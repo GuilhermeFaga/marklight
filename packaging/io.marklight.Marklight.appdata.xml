@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.marklight.Marklight</id>
+  <name>Marklight</name>
+  <summary>Lightweight Markdown notepad built with Rust and Rune</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">marklight.desktop</launchable>
+  <description>
+    <p>Minimal Markdown notepad with collapsible recent files sidebar, settled archive flow, Raw/Preview/Read modes, Base16 themes, and multi-tab editing.</p>
+  </description>
+</component>

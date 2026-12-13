@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Marklight
+Comment=Lightweight Markdown notepad
+Exec=marklight %F
+Icon=marklight
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/plain;
+StartupNotify=true
+StartupWMClass=marklight
