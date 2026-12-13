@@ -1,0 +1,26 @@
+[package]
+name = "marklight"
+version = "0.1.0"
+edition = "2024"
+resolver = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9", default-features = false, features = ["x11", "wayland-csd-frame", "png", "jpeg", "webp", "gif", "native-file-dialog"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9", default-features = false, features = ["markdown", "syntax"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }

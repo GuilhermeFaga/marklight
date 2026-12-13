@@ -1,0 +1,7 @@
+/target
+/dist
+.qa/
+.pi-lens.json
+.canon/
+/*.png
+*.AppImage
