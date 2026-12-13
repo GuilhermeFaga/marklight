@@ -1,0 +1,323 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::Mutex,
+    time::SystemTime,
+};
+
+use serde::{Deserialize, Serialize};
+
+pub type NoteId = String;
+pub type Rgb = [u8; 3];
+
+pub const DEFAULT_BASE_DIR: &str = "~/Documents/Marklight";
+pub const DEFAULT_THEME_ID: &str = "catppuccin-mocha";
+pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    Raw,
+    #[default]
+    Preview,
+    Read,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 3] = [ViewMode::Raw, ViewMode::Preview, ViewMode::Read];
+
+    pub fn next(self) -> Self {
+        match self {
+            ViewMode::Raw => ViewMode::Preview,
+            ViewMode::Preview => ViewMode::Read,
+            ViewMode::Read => ViewMode::Raw,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Raw => "Raw",
+            ViewMode::Preview => "Preview",
+            ViewMode::Read => "Read",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SidebarFilter {
+    #[default]
+    Active,
+    Archived,
+}
+
+fn default_base_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_BASE_DIR)
+}
+
+fn default_theme_id() -> String {
+    DEFAULT_THEME_ID.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_base_dir")]
+    pub base_dir: PathBuf,
+    #[serde(default = "default_theme_id")]
+    pub theme: String,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub default_mode: ViewMode,
+    #[serde(default)]
+    pub open_tabs: Vec<NoteId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<NoteId>,
+    #[serde(default)]
+    pub archived_files: BTreeSet<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            base_dir: default_base_dir(),
+            theme: default_theme_id(),
+            sidebar_collapsed: false,
+            default_mode: ViewMode::Preview,
+            open_tabs: Vec::new(),
+            active_tab: None,
+            archived_files: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteEntry {
+    pub id: NoteId,
+    pub modified: SystemTime,
+    pub archived: bool,
+}
+
+impl NoteEntry {
+    pub fn display_title(&self) -> &str {
+        strip_md_extension(&self.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified: SystemTime,
+    pub len: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TabState {
+    pub id: NoteId,
+    pub edit: rune::TextEdit,
+    pub mode: ViewMode,
+    pub revision: u64,
+    pub saved_revision: u64,
+    pub disk: DiskStamp,
+    pub dirty_since: Option<f64>,
+    pub archived: bool,
+    /// Whether `edit` holds the note's bytes; inactive tabs stay on disk until selected.
+    pub loaded: bool,
+}
+
+impl TabState {
+    pub fn new(
+        id: NoteId,
+        content: String,
+        mode: ViewMode,
+        disk: DiskStamp,
+        archived: bool,
+    ) -> Self {
+        Self {
+            id,
+            edit: rune::TextEdit::new(content),
+            mode: if archived { ViewMode::Read } else { mode },
+            revision: 0,
+            saved_revision: 0,
+            disk,
+            dirty_since: None,
+            archived,
+            loaded: true,
+        }
+    }
+
+    /// A tab whose buffer is still on disk; [`AppState`] loads it when it becomes active.
+    pub fn unloaded(id: NoteId, mode: ViewMode, disk: DiskStamp, archived: bool) -> Self {
+        Self {
+            id,
+            edit: rune::TextEdit::new(String::new()),
+            mode: if archived { ViewMode::Read } else { mode },
+            revision: 0,
+            saved_revision: 0,
+            disk,
+            dirty_since: None,
+            archived,
+            loaded: false,
+        }
+    }
+
+    /// Release the buffer, keeping the note's identity, mode and disk fingerprint.
+    pub fn unload(&mut self) {
+        self.edit = rune::TextEdit::new(String::new());
+        self.loaded = false;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn display_title(&self) -> &str {
+        strip_md_extension(&self.id)
+    }
+
+    pub fn active_lines(&self) -> RangeInclusive<usize> {
+        let (start, end) = self.edit.range();
+        let start_line = self.edit.line_of_byte(start);
+        let end_line = self.edit.line_of_byte(end);
+        if start_line <= end_line {
+            start_line..=end_line
+        } else {
+            end_line..=start_line
+        }
+    }
+}
+
+pub fn strip_md_extension(name: &str) -> &str {
+    if name.len() > 3 && name[name.len() - 3..].eq_ignore_ascii_case(".md") {
+        &name[..name.len() - 3]
+    } else {
+        name
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeDefinition {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub palette: [Rgb; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThemeColors {
+    pub is_dark: bool,
+    pub editor_bg: Rgb,
+    pub sidebar_bg: Rgb,
+    pub tab_bar_bg: Rgb,
+    pub active_tab_bg: Rgb,
+    pub hover_bg: Rgb,
+    pub selection_bg: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub text_muted: Rgb,
+    pub text_primary: Rgb,
+    pub text_strong: Rgb,
+    pub text_high: Rgb,
+    pub danger: Rgb,
+    pub list_marker: Rgb,
+    pub heading: Rgb,
+    pub code_fg: Rgb,
+    pub code_bg: Rgb,
+    pub quote_rule: Rgb,
+    pub accent: Rgb,
+    pub italic_accent: Rgb,
+    pub archived_badge: Rgb,
+    pub strike: Rgb,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenameModal {
+    pub target: NoteId,
+    pub input: rune::TextEdit,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsModal {
+    pub folder_input: rune::TextEdit,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Settings(SettingsModal),
+    Rename(RenameModal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusMessage {
+    pub kind: StatusKind,
+    pub text: String,
+    pub expires_at: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    ToggleSidebar,
+    SetSidebarFilter(SidebarFilter),
+    OpenNote(NoteId),
+    NewNote,
+    SelectTab(NoteId),
+    SelectTabIndex(usize),
+    NextTab,
+    PrevTab,
+    CloseTab(NoteId),
+    CloseActiveTab,
+    SetMode(ViewMode),
+    CycleMode,
+    ArchiveNote(NoteId),
+    RestoreNote(NoteId),
+    ToggleArchiveActive,
+    StartRename(NoteId),
+    StartRenameActive,
+    CommitRename,
+    CancelOverlay,
+    SaveActiveNow,
+    MarkActiveEdited,
+    ToggleTaskCheckbox { marker_offset: usize, checked: bool },
+    OpenLink(String),
+    PasteImage { png: Vec<u8> },
+    PasteFiles(Vec<PathBuf>),
+    OpenSettings,
+    ToggleSettings,
+    SelectTheme(String),
+    SetDefaultMode(ViewMode),
+    ApplyBaseDir(PathBuf),
+    ApplyBaseDirFromInput,
+    PickBaseDirNative,
+    ReloadNotes,
+    DismissStatus,
+}
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub themes_dir: PathBuf,
+    pub config: AppConfig,
+    pub resolved_base_dir: PathBuf,
+    pub notes: Vec<NoteEntry>,
+    pub tabs: Vec<TabState>,
+    pub active_tab: Option<NoteId>,
+    pub filter: SidebarFilter,
+    pub themes: Vec<ThemeDefinition>,
+    pub theme: ThemeDefinition,
+    pub theme_colors: ThemeColors,
+    pub kit: rune_kit::Kit,
+    pub markdown_style: rune_kit::MarkdownStyle,
+    pub overlay: Overlay,
+    pub status_message: Option<StatusMessage>,
+    pub images: rune::ImageCache,
+    pub retained_images: Mutex<HashMap<PathBuf, rune::Image>>,
+    pub clock_secs: f64,
+}

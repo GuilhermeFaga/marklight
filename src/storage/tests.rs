@@ -1,0 +1,316 @@
+use super::*;
+use crate::domain::AppConfig;
+use std::{
+    env,
+    path::PathBuf,
+    time::{Duration, UNIX_EPOCH},
+};
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = env::temp_dir().join(format!(
+                "marklight-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn pasted_images_are_exclusive_and_validated() {
+    let dir = Dir::new();
+    for bad in [&b""[..], b"not png"] {
+        assert!(save_pasted_image(&dir.0, bad).is_err());
+    }
+    assert!(!dir.0.join("attachments").exists());
+    let first = b"\x89PNG\r\n\x1a\nfirst";
+    let second = b"\x89PNG\r\n\x1a\nsecond";
+    let a = save_pasted_image(&dir.0, first.as_slice()).unwrap();
+    let b = save_pasted_image(&dir.0, second.as_slice()).unwrap();
+    assert!(a.starts_with("attachments/pasted-image-") && a.ends_with(".png"));
+    assert_ne!(a, b);
+    assert_eq!(fs::read(dir.0.join(a)).unwrap(), first);
+    assert_eq!(fs::read(dir.0.join(b)).unwrap(), second);
+}
+
+#[test]
+fn imports_copy_external_files_without_overwriting_and_reuse_local_files() {
+    let dir = Dir::new();
+    let base = dir.0.join("notes");
+    fs::create_dir(&base).unwrap();
+    let local = base.join("local.JPG");
+    fs::write(&local, "original").unwrap();
+    assert_eq!(
+        import_attachment_file(&base, &local).unwrap(),
+        ("local.JPG".into(), true)
+    );
+    assert!(!base.join("attachments").exists());
+    assert!(import_attachment_file(&base, &dir.0).is_err());
+    assert!(import_attachment_file(&base, &base.join("missing")).is_err());
+    for (name, target, image) in [
+        ("photo.png", "photo.png", true),
+        ("photo.png", "photo-2.png", true),
+        (".café.pdf", "café.pdf", false),
+        ("doc.txt", "doc.txt", false),
+    ] {
+        let src = dir.0.join(name);
+        fs::write(&src, target).unwrap();
+        let result = import_attachment_file(&base, &src).unwrap();
+        assert_eq!(result, (format!("attachments/{target}"), image));
+        assert_eq!(fs::read_to_string(base.join(result.0)).unwrap(), target);
+    }
+    assert_eq!(
+        fs::read_to_string(base.join("attachments/photo.png")).unwrap(),
+        "photo.png"
+    );
+}
+
+#[test]
+fn media_resolution_decodes_local_files_and_confines_relative_paths() {
+    let dir = Dir::new();
+    let base = dir.0.join("notes");
+    fs::create_dir_all(base.join("attachments")).unwrap();
+    for (name, raw) in [
+        ("photo.png", "attachments/photo.png"),
+        ("my pic.png", "attachments/my%20pic.png?q#f"),
+        ("my pic.png", " <attachments/my pic.png> "),
+        ("é.png", "attachments/%C3%A9.png"),
+    ] {
+        let file = base.join("attachments").join(name);
+        fs::write(&file, "data").unwrap();
+        assert_eq!(
+            resolve_media_path(&base, raw),
+            Some(file.canonicalize().unwrap())
+        );
+    }
+    let outside = dir.0.join("outside");
+    fs::write(&outside, "data").unwrap();
+    assert_eq!(
+        resolve_media_path(&base, &format!("file://{}", outside.display())),
+        Some(outside.clone())
+    );
+    assert_eq!(
+        resolve_media_path(&base, outside.to_str().unwrap()),
+        Some(outside.clone())
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside, base.join("escape")).unwrap();
+    for raw in [
+        "",
+        "HTTPS://example.org",
+        "data:image/png",
+        "mailto:x",
+        "missing",
+        "attachments",
+        "../outside",
+        "%2e%2e/outside",
+        "escape",
+    ] {
+        assert_eq!(resolve_media_path(&base, raw), None, "{raw}");
+    }
+}
+
+#[test]
+fn markdown_destinations_normalize_and_escape() {
+    assert_eq!(format_markdown_destination("a.png"), "a.png");
+    assert_eq!(
+        format_markdown_destination(r"dir\my pic.png"),
+        "<dir/my pic.png>"
+    );
+    assert_eq!(format_markdown_destination("a(1).png"), "<a(1).png>");
+    assert_eq!(format_markdown_destination("a<b>"), r"<a\<b\>>");
+}
+
+#[test]
+fn config_defaults_roundtrip_and_parse_errors() {
+    let dir = Dir::new();
+    let path = dir.0.join("nested/config.toml");
+    assert_eq!(load_config(&path).unwrap(), AppConfig::default());
+    let config = AppConfig {
+        base_dir: dir.0.clone(),
+        archived_files: [dir.0.join("é.md")].into(),
+        open_tabs: vec!["notes.md".into()],
+        active_tab: Some("notes.md".into()),
+        ..Default::default()
+    };
+    save_config(&path, &config).unwrap();
+    assert_eq!(load_config(&path).unwrap(), config);
+    save_config(&path, &AppConfig::default()).unwrap();
+    assert_eq!(load_config(&path).unwrap(), AppConfig::default());
+    fs::write(&path, "theme = [").unwrap();
+    assert!(matches!(
+        load_config(&path),
+        Err(StorageError::ConfigParse(_))
+    ));
+}
+
+#[test]
+fn tilde_only_expands_a_home_component() {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "~".into());
+    assert_eq!(expand_tilde(Path::new("~")), home);
+    assert_eq!(expand_tilde(Path::new("~/Notes")), home.join("Notes"));
+    assert_eq!(expand_tilde(Path::new("~other")), Path::new("~other"));
+}
+
+#[test]
+fn missing_base_can_be_created_but_files_are_not_folders() {
+    let dir = Dir::new();
+    let base = dir.0.join("missing/notes");
+    assert!(matches!(
+        validate_base_dir(&base),
+        Err(StorageError::InvalidBaseDir(_))
+    ));
+    assert_eq!(
+        normalize_note_path(&base.join("../notes"), "a.md"),
+        base.join("a.md")
+    );
+    ensure_base_dir(&base).unwrap();
+    validate_base_dir(&base).unwrap();
+    let file = base.join("file");
+    fs::write(&file, "").unwrap();
+    assert!(matches!(
+        ensure_base_dir(&file),
+        Err(StorageError::InvalidBaseDir(_))
+    ));
+}
+
+#[test]
+fn flat_scan_orders_ties_and_matches_absolute_archives() {
+    let dir = Dir::new();
+    let base = &dir.0;
+    fs::create_dir(base.join("folder.md")).unwrap();
+    for name in [
+        "a.md",
+        "A.MD",
+        "B.md",
+        "z.md",
+        "folder.md/nested.md",
+        ".hidden.md",
+        ".marklight.0.tmp",
+        "draft.md.tmp",
+        "abc🙂",
+    ] {
+        let seconds = if name == "z.md" { 200 } else { 100 };
+        fs::File::create(base.join(name))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(base.join("a.md"), base.join("link.md")).unwrap();
+    let archived = [base.canonicalize().unwrap().join("a.md")].into();
+    let notes = scan_notes(&base.join("folder.md/.."), &archived).unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.id.as_str(), n.archived))
+            .collect::<Vec<_>>(),
+        [
+            ("z.md", false),
+            ("A.MD", false),
+            ("a.md", true),
+            ("B.md", false)
+        ]
+    );
+}
+
+#[test]
+fn untitled_creation_never_truncates_existing_notes() {
+    let dir = Dir::new();
+    fs::write(dir.0.join("Untitled.md"), "original").unwrap();
+    for expected in ["Untitled 2.md", "Untitled 3.md"] {
+        let (id, stamp) = create_untitled_note(&dir.0).unwrap();
+        assert_eq!(id, expected);
+        assert_eq!(load_note(&dir.0, &id).unwrap(), (String::new(), stamp));
+    }
+    assert_eq!(
+        fs::read_to_string(dir.0.join("Untitled.md")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn names_preserve_unicode_and_reject_unsafe_components() {
+    for name in [
+        "", "  ", ".md", " .secret", "a/b", "a\\b", "a..b", "a\nb", "\0",
+    ] {
+        assert!(
+            matches!(validate_note_name(name), Err(StorageError::InvalidName(_))),
+            "{name:?}"
+        );
+    }
+    assert_eq!(validate_note_name(" Café 🙂 ").unwrap(), "Café 🙂.md");
+    assert_eq!(validate_note_name(" Title.Md ").unwrap(), "Title.Md");
+}
+
+#[test]
+fn save_replaces_file_and_refuses_stale_edits() {
+    let dir = Dir::new();
+    let base = &dir.0;
+    let (id, stamp) = create_untitled_note(base).unwrap();
+    let path = base.join(&id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let original = fs::File::open(&path).unwrap();
+    let saved = save_note(base, &id, "hello", Some(stamp)).unwrap();
+    assert_eq!(original.metadata().unwrap().len(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(load_note(base, &id).unwrap(), ("hello".into(), saved));
+    fs::write(&path, "other").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+    assert!(
+        matches!(save_note(base,&id,"overwrite",Some(saved)), Err(StorageError::ExternalConflict{id: conflict}) if conflict == id)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+    save_note(base, &id, "forced", None).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "forced");
+    assert_eq!(fs::read_dir(base).unwrap().count(), 1);
+}
+
+#[test]
+fn rename_returns_archive_keys_and_preserves_collisions() {
+    let dir = Dir::new();
+    let base = &dir.0;
+    fs::write(base.join("a.md"), "a").unwrap();
+    fs::write(base.join("b.md"), "b").unwrap();
+    assert!(
+        matches!(rename_note(base,"a.md","b"), Err(StorageError::AlreadyExists(id)) if id == "b.md")
+    );
+    assert_eq!(fs::read_to_string(base.join("b.md")).unwrap(), "b");
+    let (id, old, new) = rename_note(base, "a.md", " c ").unwrap();
+    assert_eq!(id, "c.md");
+    assert_eq!(old, base.canonicalize().unwrap().join("a.md"));
+    assert!(!old.exists());
+    assert_eq!(new, base.canonicalize().unwrap().join("c.md"));
+    assert_eq!(fs::read_to_string(&new).unwrap(), "a");
+    assert_eq!(rename_note(base, &id, "c").unwrap(), (id, new.clone(), new));
+}
