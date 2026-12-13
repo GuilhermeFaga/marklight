@@ -1,0 +1,769 @@
+use std::path::{Path, PathBuf};
+
+use crate::{
+    domain::*,
+    storage::{self, StorageResult},
+    themes,
+};
+use rune::TextEdit;
+
+#[cfg(test)]
+mod tests;
+
+pub fn initial_state() -> AppState {
+    init_with_paths(
+        storage::default_config_path(),
+        storage::default_themes_dir(),
+    )
+}
+
+fn discover(
+    dir: &Path,
+    id: &str,
+    errors: &mut Vec<String>,
+) -> (Vec<ThemeDefinition>, ThemeDefinition) {
+    let discovery = themes::discover_themes(dir);
+    errors.extend(discovery.errors);
+    let theme = themes::resolve_theme(&discovery.themes, id).clone();
+    if theme.id != id {
+        errors.push(format!("Theme {id} not found; using {}", theme.name));
+    }
+    (discovery.themes, theme)
+}
+
+pub fn init_with_paths(config_path: PathBuf, themes_dir: PathBuf) -> AppState {
+    let mut errors = Vec::new();
+    let config = storage::load_config(&config_path).unwrap_or_else(|e| {
+        errors.push(e.to_string());
+        AppConfig::default()
+    });
+    let resolved_base_dir = storage::expand_tilde(&config.base_dir);
+    let notes = storage::ensure_base_dir(&resolved_base_dir)
+        .and_then(|_| storage::scan_notes(&resolved_base_dir, &config.archived_files))
+        .unwrap_or_else(|e| {
+            errors.push(e.to_string());
+            Vec::new()
+        });
+    let (themes, theme) = discover(&themes_dir, &config.theme, &mut errors);
+    let theme_colors = themes::compute_colors(&theme);
+    let kit = themes::build_kit(&theme_colors);
+    let markdown_style = themes::build_markdown_style(&theme_colors, &kit);
+    let mut state = AppState {
+        config_path,
+        themes_dir,
+        config,
+        resolved_base_dir,
+        notes,
+        tabs: Vec::new(),
+        active_tab: None,
+        filter: SidebarFilter::Active,
+        themes,
+        theme,
+        theme_colors,
+        kit,
+        markdown_style,
+        overlay: Overlay::None,
+        status_message: None,
+        images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
+        retained_images: std::sync::Mutex::new(std::collections::HashMap::new()),
+        clock_secs: 0.0,
+    };
+    for id in std::mem::take(&mut state.config.open_tabs) {
+        let _ = state.load_tab(&id);
+    }
+    let preferred = state
+        .config
+        .active_tab
+        .take()
+        .filter(|id| state.index(id).is_some());
+    state.active_tab = None;
+    let mut candidates = Vec::with_capacity(state.tabs.len());
+    if let Some(pref) = preferred {
+        candidates.push(pref);
+    }
+    for tab in &state.tabs {
+        if candidates.first() != Some(&tab.id) {
+            candidates.push(tab.id.clone());
+        }
+    }
+    for id in candidates {
+        match state.ensure_tab_loaded(&id) {
+            Ok(()) => {
+                state.active_tab = Some(id);
+                break;
+            }
+            Err(err) => {
+                if let Some(idx) = state.index(&id) {
+                    state.tabs.remove(idx);
+                }
+                errors.push(err.to_string());
+            }
+        }
+    }
+    state.sync_session();
+    if !errors.is_empty() {
+        state.set_error(errors.join("; "));
+    }
+    state
+}
+
+pub fn setup(state: &mut AppState, waker: rune::Waker) {
+    state.images = rune::ImageCache::new(waker);
+    state
+        .retained_images
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+pub fn poll(state: &mut AppState, clock_secs: f64, _tx: &mut rune::Tx) -> bool {
+    state.clock_secs = clock_secs;
+    let expired = state
+        .status_message
+        .as_ref()
+        .and_then(|s| s.expires_at)
+        .is_some_and(|t| clock_secs >= t);
+    if expired {
+        state.status_message = None;
+    }
+    match state.flush_matching(|tab| {
+        tab.dirty_since
+            .is_some_and(|since| clock_secs - since >= AUTOSAVE_DEBOUNCE_SECS)
+    }) {
+        Ok(saved) => expired || saved,
+        Err(e) => {
+            state.set_error(e.to_string());
+            true
+        }
+    }
+}
+
+pub fn on_close_request(state: &mut AppState, _tx: &mut rune::Tx) -> rune::CloseResponse {
+    match state.flush_all_dirty() {
+        Ok(()) => rune::CloseResponse::Close,
+        Err(err) => {
+            state.set_error(format!("Unsaved changes could not be saved: {err}"));
+            rune::CloseResponse::Defer
+        }
+    }
+}
+
+pub fn on_quit_request(state: &mut AppState, _tx: &mut rune::Tx) -> rune::QuitResponse {
+    match state.flush_all_dirty() {
+        Ok(()) => rune::QuitResponse::Quit,
+        Err(err) => {
+            state.set_error(format!("Unsaved changes could not be saved: {err}"));
+            rune::QuitResponse::Defer
+        }
+    }
+}
+
+impl AppState {
+    pub fn dispatch(&mut self, cmd: Command, tx: &mut rune::Tx) {
+        let rename = matches!(cmd, Command::CommitRename);
+        let folder = matches!(
+            cmd,
+            Command::ApplyBaseDir(_) | Command::ApplyBaseDirFromInput
+        );
+        if let Err(e) = self.execute(cmd, tx) {
+            let message = e.to_string();
+            match &mut self.overlay {
+                Overlay::Rename(m) if rename => m.error = Some(message.clone()),
+                Overlay::Settings(m) if folder => m.error = Some(message.clone()),
+                _ => {}
+            }
+            self.set_error(message);
+        }
+    }
+
+    fn execute(&mut self, cmd: Command, tx: &mut rune::Tx) -> StorageResult<()> {
+        use Command::*;
+        match cmd {
+            ToggleSidebar => {
+                self.config.sidebar_collapsed ^= true;
+                self.persist()?;
+            }
+            SetSidebarFilter(f) => self.filter = f,
+            OpenNote(id) => {
+                self.load_tab(&id)?;
+                self.select(id)?;
+            }
+            NewNote => {
+                let (id, disk) = storage::create_untitled_note(&self.resolved_base_dir)?;
+                self.config.archived_files.remove(&self.key(&id));
+                self.tabs.push(TabState::new(
+                    id.clone(),
+                    String::new(),
+                    self.config.default_mode,
+                    disk,
+                    false,
+                ));
+                self.filter = SidebarFilter::Active;
+                self.select(id)?;
+                self.rescan()?;
+            }
+            SelectTab(id) => self.select(id)?,
+            SelectTabIndex(idx) => {
+                let tab = if idx == usize::MAX {
+                    self.tabs.last()
+                } else {
+                    self.tabs.get(idx)
+                };
+                if let Some(tab) = tab {
+                    self.select(tab.id.clone())?;
+                }
+            }
+            NextTab | PrevTab => {
+                if let Some(i) = self.active_tab.as_deref().and_then(|id| self.index(id)) {
+                    let n = self.tabs.len();
+                    let next = if cmd == NextTab {
+                        (i + 1) % n
+                    } else {
+                        (i + n - 1) % n
+                    };
+                    self.select(self.tabs[next].id.clone())?;
+                }
+            }
+            CloseTab(id) => self.close(&id)?,
+            CloseActiveTab => {
+                if let Some(id) = self.active_tab.clone() {
+                    self.close(&id)?;
+                }
+            }
+            SetMode(_) | CycleMode => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let mode = if let SetMode(mode) = cmd {
+                        mode
+                    } else {
+                        tab.mode.next()
+                    };
+                    if tab.archived && mode != ViewMode::Read {
+                        self.info("Restore archived note to edit");
+                    } else {
+                        tab.mode = mode;
+                    }
+                }
+            }
+            ArchiveNote(id) => self.set_archived(&id, true)?,
+            RestoreNote(id) => self.set_archived(&id, false)?,
+            ToggleArchiveActive => {
+                if let Some(tab) = self.active_tab_ref() {
+                    self.set_archived(&tab.id.clone(), !tab.archived)?;
+                }
+            }
+            StartRename(id) => self.start_rename(id),
+            StartRenameActive => {
+                if let Some(id) = self.active_tab.clone() {
+                    self.start_rename(id);
+                }
+            }
+            CommitRename => self.commit_rename()?,
+            CancelOverlay => self.overlay = Overlay::None,
+            SaveActiveNow => {
+                if let Some(id) = self.active_tab.clone() {
+                    self.save_tab_by_id(&id)?;
+                    self.info("Saved");
+                }
+            }
+            MarkActiveEdited => {
+                let now = self.clock_secs;
+                if let Some(tab) = self.active_tab_mut().filter(|t| !t.archived) {
+                    tab.revision += 1;
+                    tab.dirty_since = Some(now);
+                }
+            }
+            ToggleTaskCheckbox {
+                marker_offset,
+                checked,
+            } => {
+                let now = self.clock_secs;
+                let Some(tab) = self.active_tab_mut() else {
+                    return Ok(());
+                };
+                if tab.archived {
+                    self.info("Restore archived note to edit");
+                    return Ok(());
+                }
+                if crate::markdown::toggle_task_checkbox(&mut tab.edit.text, marker_offset, checked)
+                {
+                    tab.edit.sync_invariants();
+                    tab.revision += 1;
+                    tab.dirty_since = Some(now);
+                }
+            }
+            OpenLink(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                        Err(err) => self.set_error(format!("Could not open link: {err}")),
+                    }
+                } else {
+                    self.info(format!("Unsupported link: {url}"));
+                }
+            }
+            PasteImage { png } => {
+                if self.paste_target().is_none() {
+                    return Ok(());
+                }
+                let rel = storage::save_pasted_image(&self.resolved_base_dir, &png)?;
+                let dest = storage::format_markdown_destination(&rel);
+                if self.insert_markdown_at_caret(&format!("![]({dest})")) {
+                    self.info("Pasted image");
+                }
+            }
+            PasteFiles(paths) => {
+                if paths.is_empty() || self.paste_target().is_none() {
+                    return Ok(());
+                }
+                let mut snippets = Vec::new();
+                let mut first_err = None;
+                for path in paths {
+                    match storage::import_attachment_file(&self.resolved_base_dir, &path) {
+                        Ok((rel, is_image)) => {
+                            let dest = storage::format_markdown_destination(&rel);
+                            let path = Path::new(&rel);
+                            let label = if is_image {
+                                path.file_stem()
+                            } else {
+                                path.file_name()
+                            };
+                            let label = label
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .replace('[', "\\[")
+                                .replace(']', "\\]");
+                            let prefix = if is_image { "!" } else { "" };
+                            snippets.push(format!("{prefix}[{label}]({dest})"));
+                        }
+                        Err(err) => {
+                            first_err.get_or_insert(err);
+                        }
+                    }
+                }
+                let count = snippets.len();
+                if count == 0 {
+                    return first_err.map_or(Ok(()), Err);
+                }
+                if self.insert_markdown_at_caret(&snippets.join("\n")) {
+                    match first_err {
+                        Some(err) => self.set_error(err.to_string()),
+                        None if count == 1 => self.info("Attached 1 file"),
+                        None => self.info(format!("Attached {count} files")),
+                    }
+                }
+            }
+            ToggleSettings if matches!(self.overlay, Overlay::Settings(_)) => {
+                self.overlay = Overlay::None
+            }
+            ToggleSettings | OpenSettings => {
+                self.overlay = Overlay::Settings(SettingsModal {
+                    folder_input: TextEdit::new(
+                        self.config.base_dir.to_string_lossy().into_owned(),
+                    ),
+                    error: None,
+                })
+            }
+            SelectTheme(id) => {
+                if let Some(theme) = self.themes.iter().find(|t| t.id == id) {
+                    self.theme = theme.clone();
+                    self.refresh_palette();
+                    self.config.theme = id;
+                    self.persist()?;
+                } else {
+                    self.set_error(format!("Theme {id} not found"));
+                }
+            }
+            SetDefaultMode(mode) => {
+                self.config.default_mode = mode;
+                self.persist()?;
+            }
+            ApplyBaseDir(path) => self.apply_folder(path)?,
+            ApplyBaseDirFromInput => {
+                if let Overlay::Settings(m) = &self.overlay {
+                    self.apply_folder(PathBuf::from(m.folder_input.text.trim()))?;
+                }
+            }
+            PickBaseDirNative => tx.open_folder(
+                rune::FileDialogOptions::default(),
+                |s: &mut AppState, result, tx| match result {
+                    Ok(Some(path)) => s.dispatch(ApplyBaseDir(path), tx),
+                    Ok(None) => {}
+                    Err(err) => s.set_error(format!("Folder dialog unavailable: {err}")),
+                },
+            ),
+            ReloadNotes => self.reload()?,
+            DismissStatus => self.status_message = None,
+        }
+        Ok(())
+    }
+
+    fn set_error(&mut self, text: String) {
+        self.status_message = Some(StatusMessage {
+            kind: StatusKind::Error,
+            text,
+            expires_at: None,
+        });
+    }
+
+    pub fn resolve_image_with_path(&self, src: &str) -> Option<(PathBuf, rune::Image)> {
+        let path = storage::resolve_media_path(&self.resolved_base_dir, src)?;
+        if let Some(existing) = self
+            .retained_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            .cloned()
+        {
+            return Some((path, existing));
+        }
+        let img = self.images.file(&path, 640.0, 2.0);
+        let mut retained = self
+            .retained_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = retained.entry(path.clone()).or_insert(img).clone();
+        Some((path, entry))
+    }
+
+    pub fn resolve_image(&self, src: &str) -> Option<rune::Image> {
+        self.resolve_image_with_path(src).map(|(_, img)| img)
+    }
+
+    /// Drop every retained handle whose file is not in `keep`, releasing the decoder's buffer.
+    pub fn retain_only_images(&self, keep: &std::collections::HashSet<PathBuf>) {
+        self.retained_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|path, _| keep.contains(path));
+    }
+
+    pub fn clear_retained_images(&self) {
+        self.retained_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn paste_target(&mut self) -> Option<&mut TabState> {
+        match self.active_tab_ref() {
+            None => self.info("Open a note first"),
+            Some(tab) if tab.archived => self.info("Restore archived note to edit"),
+            Some(_) => return self.active_tab_mut(),
+        }
+        None
+    }
+
+    fn insert_markdown_at_caret(&mut self, snippet: &str) -> bool {
+        let now = self.clock_secs;
+        let Some(tab) = self.paste_target() else {
+            return false;
+        };
+        let (start, end) = tab.edit.range();
+        let text = &mut tab.edit.text;
+        let start = text.floor_char_boundary(start);
+        let end = text.floor_char_boundary(end);
+        text.replace_range(start..end, snippet);
+        let pos = start + snippet.len();
+        tab.edit.set_selection(pos, pos);
+        tab.edit.sync_invariants();
+        tab.revision += 1;
+        tab.dirty_since = Some(now);
+        true
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status_message = Some(StatusMessage {
+            kind: StatusKind::Info,
+            text: text.into(),
+            expires_at: Some(self.clock_secs + 3.0),
+        });
+    }
+
+    fn sync_session(&mut self) {
+        self.config.open_tabs = self.tabs.iter().map(|t| t.id.clone()).collect();
+        self.config.active_tab.clone_from(&self.active_tab);
+    }
+
+    fn persist(&mut self) -> StorageResult<()> {
+        self.sync_session();
+        storage::save_config(&self.config_path, &self.config)
+    }
+
+    fn rescan(&mut self) -> StorageResult<()> {
+        self.notes = storage::scan_notes(&self.resolved_base_dir, &self.config.archived_files)?;
+        Ok(())
+    }
+
+    fn key(&self, id: &str) -> PathBuf {
+        storage::normalize_note_path(&self.resolved_base_dir, id)
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn load_tab(&mut self, id: &str) -> StorageResult<()> {
+        if self.index(id).is_none() {
+            let disk = storage::stat_note(&self.resolved_base_dir, id)?;
+            let archived = self.config.archived_files.contains(&self.key(id));
+            self.tabs.push(TabState::unloaded(
+                id.into(),
+                self.config.default_mode,
+                disk,
+                archived,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read `id`'s bytes into its tab if they were released while it was inactive.
+    fn ensure_tab_loaded(&mut self, id: &str) -> StorageResult<()> {
+        let Some(i) = self.index(id) else {
+            return Ok(());
+        };
+        if self.tabs[i].loaded {
+            return Ok(());
+        }
+        let (text, disk) = storage::load_note(&self.resolved_base_dir, id)?;
+        let tab = &mut self.tabs[i];
+        tab.edit = TextEdit::new(text);
+        tab.disk = disk;
+        tab.loaded = true;
+        Ok(())
+    }
+
+    fn select(&mut self, id: NoteId) -> StorageResult<()> {
+        if self.index(&id).is_none() {
+            return Ok(());
+        }
+        // Read the new tab first so a failure leaves the current one untouched.
+        self.ensure_tab_loaded(&id)?;
+        if let Some(prev_id) = self.active_tab.clone()
+            && prev_id != id
+            && let Some(prev) = self.tabs.iter_mut().find(|t| t.id == prev_id)
+            && !prev.is_dirty()
+            && (!prev.edit.has_history() || prev.edit.text.len() > 8192)
+        {
+            prev.unload();
+        }
+        self.active_tab = Some(id);
+        self.persist()
+    }
+
+    fn close(&mut self, id: &str) -> StorageResult<()> {
+        if let Some(i) = self.index(id) {
+            self.remove_tab(i)?;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn remove_tab(&mut self, i: usize) -> StorageResult<()> {
+        let id = self.tabs[i].id.clone();
+        self.save_tab_by_id(&id)?;
+        self.tabs.remove(i);
+        if self.active_tab.as_ref() == Some(&id) {
+            self.active_tab = None;
+            let mut next_idx = i;
+            while !self.tabs.is_empty() {
+                let idx = next_idx.min(self.tabs.len() - 1);
+                let next_id = self.tabs[idx].id.clone();
+                match self.ensure_tab_loaded(&next_id) {
+                    Ok(()) => {
+                        self.active_tab = Some(next_id);
+                        break;
+                    }
+                    Err(err) => {
+                        self.tabs.remove(idx);
+                        self.set_error(err.to_string());
+                        next_idx = idx;
+                    }
+                }
+            }
+        }
+        if self.active_tab.is_none() {
+            self.clear_retained_images();
+        }
+        Ok(())
+    }
+
+    fn set_archived(&mut self, id: &str, archived: bool) -> StorageResult<()> {
+        let key = self.key(id);
+        let action = if archived {
+            if let Some(i) = self.index(id) {
+                self.remove_tab(i)?;
+            }
+            self.config.archived_files.insert(key);
+            "Archived"
+        } else {
+            self.config.archived_files.remove(&key);
+            if let Some(i) = self.index(id) {
+                self.tabs[i].archived = false;
+                self.tabs[i].mode = self.config.default_mode;
+            }
+            "Restored"
+        };
+        self.persist()?;
+        self.rescan()?;
+        self.info(format!("{action} {}", strip_md_extension(id)));
+        Ok(())
+    }
+
+    fn start_rename(&mut self, target: NoteId) {
+        let stem = strip_md_extension(&target);
+        let mut input = TextEdit::new(stem.to_owned());
+        input.set_selection(0, stem.len());
+        self.overlay = Overlay::Rename(RenameModal {
+            target,
+            input,
+            error: None,
+        });
+    }
+
+    fn commit_rename(&mut self) -> StorageResult<()> {
+        let Overlay::Rename(m) = &self.overlay else {
+            return Ok(());
+        };
+        let (target, name) = (m.target.clone(), m.input.text.clone());
+        self.save_tab_by_id(&target)?;
+        let (id, old, new) = storage::rename_note(&self.resolved_base_dir, &target, &name)?;
+        if let Some(i) = self.index(&target) {
+            self.tabs[i].id = id.clone();
+        }
+        if self.active_tab.as_ref() == Some(&target) {
+            self.active_tab = Some(id);
+        }
+        if self.config.archived_files.remove(&old) {
+            self.config.archived_files.insert(new);
+        }
+        self.overlay = Overlay::None;
+        self.persist()?;
+        self.rescan()
+    }
+
+    fn apply_folder(&mut self, path: PathBuf) -> StorageResult<()> {
+        self.flush_matching(|_| true)?;
+        let dir = storage::expand_tilde(&path);
+        storage::ensure_base_dir(&dir)?;
+        let notes = storage::scan_notes(&dir, &self.config.archived_files)?;
+        self.config.base_dir = path;
+        self.resolved_base_dir = dir;
+        self.notes = notes;
+        self.tabs.clear();
+        self.active_tab = None;
+        self.clear_retained_images();
+        self.overlay = Overlay::None;
+        self.persist()
+    }
+
+    fn refresh_palette(&mut self) {
+        self.theme_colors = themes::compute_colors(&self.theme);
+        self.kit = themes::build_kit(&self.theme_colors);
+        self.markdown_style = themes::build_markdown_style(&self.theme_colors, &self.kit);
+    }
+
+    fn reload(&mut self) -> StorageResult<()> {
+        let mut errors = Vec::new();
+        (self.themes, self.theme) = discover(&self.themes_dir, &self.config.theme, &mut errors);
+        self.refresh_palette();
+        if !errors.is_empty() {
+            self.set_error(errors.join("; "));
+        }
+        self.rescan()?;
+        if let Some(i) = self.active_tab.as_deref().and_then(|id| self.index(id)) {
+            let tab = &mut self.tabs[i];
+            if !tab.is_dirty() {
+                let (text, disk) = storage::load_note(&self.resolved_base_dir, &tab.id)?;
+                if text != tab.edit.text {
+                    tab.edit = TextEdit::new(text);
+                    tab.revision += 1;
+                    tab.saved_revision = tab.revision;
+                }
+                tab.disk = disk;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_matching(&mut self, include: impl Fn(&TabState) -> bool) -> StorageResult<bool> {
+        let mut saved = false;
+        let mut error = None;
+        for tab in &mut self.tabs {
+            if !tab.is_dirty() || !include(tab) {
+                continue;
+            }
+            tab.dirty_since = None;
+            match storage::save_note(
+                &self.resolved_base_dir,
+                &tab.id,
+                &tab.edit.text,
+                Some(tab.disk),
+            ) {
+                Ok(disk) => {
+                    tab.disk = disk;
+                    tab.saved_revision = tab.revision;
+                    saved = true;
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        if saved {
+            self.rescan()?;
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(saved),
+        }
+    }
+
+    fn save_tab_by_id(&mut self, id: &str) -> StorageResult<()> {
+        self.flush_matching(|tab| tab.id == id).map(|_| ())
+    }
+
+    pub fn flush_all_dirty(&mut self) -> Result<(), String> {
+        self.flush_matching(|_| true)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn active_tab_ref(&self) -> Option<&TabState> {
+        let id = self.active_tab.as_deref()?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
+        let id = self.active_tab.as_deref()?;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn active_edit_mut(&mut self) -> Option<&mut rune::TextEdit> {
+        self.active_tab_mut().map(|t| &mut t.edit)
+    }
+
+    pub fn rename_input_mut(&mut self) -> Option<&mut rune::TextEdit> {
+        match &mut self.overlay {
+            Overlay::Rename(modal) => Some(&mut modal.input),
+            _ => None,
+        }
+    }
+
+    pub fn settings_folder_input_mut(&mut self) -> Option<&mut rune::TextEdit> {
+        match &mut self.overlay {
+            Overlay::Settings(modal) => Some(&mut modal.folder_input),
+            _ => None,
+        }
+    }
+
+    pub fn visible_notes(&self) -> Vec<&NoteEntry> {
+        self.notes
+            .iter()
+            .filter(|n| n.archived == (self.filter == SidebarFilter::Archived))
+            .collect()
+    }
+}
