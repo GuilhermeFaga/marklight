@@ -978,3 +978,169 @@ fn pasting_and_dropping_files_attaches_images_and_docs_and_respects_archive() {
         "pasting into an archived note must not create orphan attachments"
     );
 }
+
+fn active_text(rt: &Rt) -> String {
+    rt.state.active_tab_ref().unwrap().edit.text.clone()
+}
+
+fn active_selection(rt: &Rt) -> (usize, usize) {
+    rt.state.active_tab_ref().unwrap().edit.range()
+}
+
+fn set_caret(rt: &mut Rt, byte: usize) {
+    rt.update(|s, _| {
+        s.active_edit_mut().expect("active edit").set_caret(byte);
+    });
+    rt.frame(0.01);
+}
+
+#[test]
+fn checklist_enter_continues_in_preview_and_raw_with_undo_redo_and_autosave() {
+    let (_dir, mut rt) = launch();
+    rt.click("note-Alpha.md");
+    visible(&rt, "editor-preview-Alpha.md");
+
+    // Preview: a checked task continues with the same bullet and a fresh unchecked box.
+    let edited = "- [x] café 🚀";
+    replace(&mut rt, "editor-preview-Alpha.md", edited);
+    rt.click("editor-preview-Alpha.md");
+    set_caret(&mut rt, edited.len());
+    press(&mut rt, Key::Enter, false);
+    let expected = "- [x] café 🚀\n- [ ] ";
+    assert_eq!(active_text(&rt), expected);
+    assert_eq!(active_selection(&rt), (expected.len(), expected.len()));
+    assert!(rt.state.active_tab_ref().unwrap().is_dirty());
+    assert_eq!(rt.state.active_tab_ref().unwrap().active_lines(), 1..=1);
+
+    // One undo/redo step carries the caret with the continuation.
+    press(&mut rt, Key::Command('z'), false);
+    assert_eq!(active_text(&rt), edited);
+    assert_eq!(active_selection(&rt), (edited.len(), edited.len()));
+    press(&mut rt, Key::Command('z'), true);
+    assert_eq!(active_text(&rt), expected);
+    assert_eq!(active_selection(&rt), (expected.len(), expected.len()));
+
+    // The edit schedules the normal debounced autosave.
+    for _ in 0..12 {
+        rt.frame(0.05);
+    }
+    assert!(!rt.state.active_tab_ref().unwrap().is_dirty());
+    assert_eq!(
+        fs::read_to_string(rt.state.resolved_base_dir.join("Alpha.md")).unwrap(),
+        expected
+    );
+
+    // Preview: splitting at the caret moves the tail to a fresh task line.
+    replace(&mut rt, "editor-preview-Alpha.md", "- [ ] olá mundo");
+    rt.click("editor-preview-Alpha.md");
+    set_caret(&mut rt, "- [ ] olá ".len());
+    press(&mut rt, Key::Enter, false);
+    let expected = "- [ ] olá \n- [ ] mundo";
+    assert_eq!(active_text(&rt), expected);
+    let tail = expected.find("mundo").unwrap();
+    assert_eq!(active_selection(&rt), (tail, tail));
+
+    // A selection inside the task is replaced; undo restores both text and selection.
+    replace(&mut rt, "editor-preview-Alpha.md", "- [ ] olá mundo");
+    rt.click("editor-preview-Alpha.md");
+    let selected = "- [ ] olá ".len();
+    rt.update(|s, _| {
+        s.active_edit_mut()
+            .unwrap()
+            .set_selection(selected, selected + "mundo".len());
+    });
+    rt.frame(0.01);
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), "- [ ] olá \n- [ ] ");
+    assert_eq!(active_selection(&rt), (18, 18));
+    press(&mut rt, Key::Command('z'), false);
+    assert_eq!(active_text(&rt), "- [ ] olá mundo");
+    assert_eq!(active_selection(&rt), (selected, selected + "mundo".len()));
+
+    // Enter on an empty task leaves the checklist and keeps surrounding lines intact.
+    replace(&mut rt, "editor-preview-Alpha.md", "top\n  - [ ] \nbottom");
+    rt.click("editor-preview-Alpha.md");
+    set_caret(&mut rt, "top\n  - [ ] ".len());
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), "top\n\nbottom");
+    assert_eq!(active_selection(&rt), ("top\n".len(), "top\n".len()));
+
+    // Raw mode routes the same hook, preserving indentation and replacing the box state.
+    rt.click("mode-raw");
+    replace(&mut rt, "editor-raw-Alpha.md", "  * [X] item");
+    rt.click("editor-raw-Alpha.md");
+    set_caret(&mut rt, "  * [X] item".len());
+    press(&mut rt, Key::Enter, false);
+    let expected = "  * [X] item\n  * [ ] ";
+    assert_eq!(active_text(&rt), expected);
+    assert_eq!(active_selection(&rt), (expected.len(), expected.len()));
+
+    replace(&mut rt, "editor-raw-Alpha.md", "- [~] café fim");
+    rt.click("editor-raw-Alpha.md");
+    set_caret(&mut rt, "- [~] café ".len());
+    press(&mut rt, Key::Enter, false);
+    let expected = "- [~] café \n- [ ] fim";
+    assert_eq!(active_text(&rt), expected);
+    let tail = expected.find("fim").unwrap();
+    assert_eq!(active_selection(&rt), (tail, tail));
+
+    // Plain Enter on non-tasks and inside fenced code keeps its normal newline behavior.
+    replace(&mut rt, "editor-raw-Alpha.md", "plain");
+    rt.click("editor-raw-Alpha.md");
+    set_caret(&mut rt, 5);
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), "plain\n");
+
+    // Modified Enter stays the editor's own newline, not checklist continuation.
+    replace(&mut rt, "editor-raw-Alpha.md", "- [ ] x");
+    rt.click("editor-raw-Alpha.md");
+    set_caret(&mut rt, 7);
+    press(&mut rt, Key::Enter, true);
+    assert_eq!(active_text(&rt), "- [ ] x\n");
+
+    let fenced = "```\n- [ ] code\n```";
+    replace(&mut rt, "editor-raw-Alpha.md", fenced);
+    rt.click("editor-raw-Alpha.md");
+    set_caret(&mut rt, "```\n- [ ] code".len());
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), "```\n- [ ] code\n\n```");
+}
+
+#[test]
+fn checklist_enter_respects_ime_overlays_read_and_archive() {
+    let (_dir, mut rt) = launch();
+    rt.click("note-Alpha.md");
+    let task = "- [ ] task";
+    replace(&mut rt, "editor-preview-Alpha.md", task);
+    rt.click("editor-preview-Alpha.md");
+    set_caret(&mut rt, task.len());
+
+    // IME composition owns Enter; it must not continue the checklist.
+    rt.ime(rune::Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.01);
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), task);
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.01);
+
+    // Rename overlay owns Enter while open; the background task is untouched.
+    press(&mut rt, Key::Function(2), false);
+    visible(&rt, "rename-input");
+    press(&mut rt, Key::Enter, false);
+    assert!(rt.find("rename-dialog").is_none());
+    assert_eq!(active_text(&rt), task);
+
+    // Read has no editable input to route Enter into the checklist.
+    rt.click("mode-read");
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), task);
+
+    // Archived notes reopen read-only; Enter leaves the saved task unchanged.
+    rt.click("mode-preview");
+    rt.click("btn-archive-active");
+    rt.click("filter-archived");
+    rt.click("note-Alpha.md");
+    assert!(rt.state.active_tab_ref().unwrap().archived);
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(active_text(&rt), task);
+}

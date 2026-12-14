@@ -52,6 +52,8 @@ fn is_fence(event: &Event<'_>) -> bool {
     )
 }
 
+pub(crate) const TASK_CHECKBOX_SIZE: f32 = 20.0;
+
 struct TaskMarker {
     bracket: usize,
     len: usize,
@@ -81,6 +83,60 @@ fn task_marker(src: &str) -> Option<TaskMarker> {
     })
 }
 
+fn fenced_at(text: &str, byte: usize) -> bool {
+    events(text).any(|(event, range)| range.contains(&byte) && is_fence(&event))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskEnter {
+    pub range: Range<usize>,
+    pub insert: String,
+    pub caret: usize,
+}
+
+pub fn task_enter(text: &str, start: usize, end: usize) -> Option<TaskEnter> {
+    let len = text.len();
+    let start = text.floor_char_boundary(start.min(len));
+    let end = text.floor_char_boundary(end.clamp(start, len));
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[start..].find('\n').map_or(len, |i| start + i);
+    let content_end = if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    if end > content_end {
+        return None;
+    }
+    let src = &text[line_start..content_end];
+    let indent = src.len() - src.trim_start_matches([' ', '\t']).len();
+    let bullet = line_start + indent;
+    let marker = task_marker(&text[bullet..content_end])?;
+    let bracket = bullet + marker.bracket;
+    let marker_end = bullet + marker.len;
+    if start < marker_end || fenced_at(text, bracket) {
+        return None;
+    }
+    if text[marker_end..content_end].trim().is_empty() {
+        return Some(TaskEnter {
+            range: line_start..content_end,
+            insert: String::new(),
+            caret: line_start,
+        });
+    }
+    let before_box = &text[line_start..bracket];
+    let mut prefix = String::with_capacity(before_box.len() + 5);
+    prefix.push_str(before_box);
+    prefix.push_str("[ ] ");
+    let insert = format!("\n{prefix}");
+    let caret = start + insert.len();
+    Some(TaskEnter {
+        range: start..end,
+        insert,
+        caret,
+    })
+}
+
 pub fn task_checkbox_at_byte(text: &str, byte: usize) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     bytes.get(byte)?;
@@ -92,9 +148,7 @@ pub fn task_checkbox_at_byte(text: &str, byte: usize) -> Option<(usize, bool)> {
     let src = line.trim_start_matches([' ', '\t']);
     let bullet = start + line.len() - src.len();
     let marker = task_marker(src)?;
-    if !(bullet..bullet + marker.len).contains(&byte)
-        || events(text).any(|(event, range)| range.contains(&byte) && is_fence(&event))
-    {
+    if !(bullet..bullet + marker.len).contains(&byte) || fenced_at(text, byte) {
         return None;
     }
     Some((bullet + marker.bracket, !marker.checked))
@@ -533,10 +587,24 @@ impl Editor<'_> {
     }
 
     fn marker(&mut self, r: Range<usize>, replacement: Option<&str>, color: Color) {
+        self.marker_with_size(r, replacement, color, None);
+    }
+
+    fn marker_with_size(
+        &mut self,
+        r: Range<usize>,
+        replacement: Option<&str>,
+        color: Color,
+        size: Option<f32>,
+    ) {
         if r.is_empty() {
             return;
         }
-        self.out.spans.push(Span::new(r.start, r.end).color(color));
+        let mut span = Span::new(r.start, r.end).color(color);
+        if let Some(size) = size {
+            span = span.size(size);
+        }
+        self.out.spans.push(span);
         if let Some(s) = replacement
             && self.inactive(&r)
         {
@@ -565,10 +633,12 @@ impl Editor<'_> {
     fn item(&mut self, start: usize) {
         let src = &self.text[start..self.lines[self.line(start)].end];
         let mut color = rgb(self.colors.list_marker);
+        let mut size = None;
         let (len, replacement) = if src.starts_with(['-', '+', '*']) {
             if let Some(task) = task_marker(src) {
                 if self.inactive(&(start..start + task.len)) {
                     color = rgb(self.colors.accent);
+                    size = Some(TASK_CHECKBOX_SIZE);
                 }
                 (task.len, Some(if task.checked { "☑ " } else { "☐ " }))
             } else {
@@ -581,7 +651,7 @@ impl Editor<'_> {
             }
             (src.len() - src[digits + 1..].trim_start().len(), None)
         };
-        self.marker(start..start + len, replacement, color);
+        self.marker_with_size(start..start + len, replacement, color, size);
     }
 
     fn quote(&mut self, r: Range<usize>) {

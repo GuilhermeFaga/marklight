@@ -157,6 +157,123 @@ fn checkbox_updates_preserve_unicode_and_reject_stale_offsets() {
     assert_eq!(s, original);
 }
 
+fn applied_task_enter(src: &str, sel: Range<usize>) -> Option<(String, usize)> {
+    let plan = task_enter(src, sel.start, sel.end)?;
+    let mut out = src.to_owned();
+    assert_eq!(plan.caret, plan.range.start + plan.insert.len());
+    out.replace_range(plan.range, &plan.insert);
+    Some((out, plan.caret))
+}
+
+#[test]
+fn enter_on_a_task_continues_the_checklist_with_the_same_prefix() {
+    for (src, expected) in [
+        ("- [ ] one", "- [ ] one\n- [ ] "),
+        ("- [x] done", "- [x] done\n- [ ] "),
+        ("* [X] café 🚀", "* [X] café 🚀\n* [ ] "),
+        ("  + [~] tarefa", "  + [~] tarefa\n  + [ ] "),
+        ("\t- [ ] a", "\t- [ ] a\n\t- [ ] "),
+    ] {
+        let (out, caret) = applied_task_enter(src, src.len()..src.len()).unwrap();
+        assert_eq!(out, expected, "{src:?}");
+        assert_eq!(caret, out.len(), "{src:?}");
+    }
+}
+
+#[test]
+fn enter_on_a_task_splits_at_caret_and_selection_preserving_unicode() {
+    let src = "- [x] hello world";
+    let at = src.find('w').unwrap();
+    let (out, caret) = applied_task_enter(src, at..at).unwrap();
+    assert_eq!(out, "- [x] hello \n- [ ] world");
+    assert_eq!(caret, out.find("world").unwrap());
+
+    let src = "- [ ] café 🚀 fim";
+    let at = src.find("fim").unwrap();
+    let (out, caret) = applied_task_enter(src, at..at).unwrap();
+    assert_eq!(out, "- [ ] café 🚀 \n- [ ] fim");
+    assert_eq!(caret, out.find("fim").unwrap());
+
+    let src = "- [ ] olá mundo";
+    let start = src.find("mundo").unwrap();
+    let (out, caret) = applied_task_enter(src, start..src.len()).unwrap();
+    assert_eq!(out, "- [ ] olá \n- [ ] ");
+    assert_eq!(caret, out.len());
+}
+
+#[test]
+fn enter_on_an_empty_task_exits_the_checklist() {
+    for src in ["- [ ] ", "  - [x] ", "- [~]   "] {
+        let (out, caret) = applied_task_enter(src, src.len()..src.len()).unwrap();
+        assert_eq!(out, "", "{src:?}");
+        assert_eq!(caret, 0, "{src:?}");
+    }
+    let src = "before\n  - [ ] \nafter";
+    let at = "before\n  - [ ] ".len();
+    let (out, caret) = applied_task_enter(src, at..at).unwrap();
+    assert_eq!(out, "before\n\nafter");
+    assert_eq!(caret, "before\n".len());
+    let src = "- [ ] \r\nnext";
+    let (out, caret) = applied_task_enter(src, 6..6).unwrap();
+    assert_eq!(out, "\r\nnext");
+    assert_eq!(caret, 0);
+}
+
+#[test]
+fn enter_on_a_task_handles_crlf_without_duplicating_the_line_break() {
+    let src = "- [x] ok\r\nnext";
+    let at = "- [x] ok".len();
+    let (out, caret) = applied_task_enter(src, at..at).unwrap();
+    assert_eq!(out, "- [x] ok\n- [ ] \r\nnext");
+    assert_eq!(caret, "- [x] ok\n- [ ] ".len());
+}
+
+#[test]
+fn enter_on_non_tasks_fences_markers_and_cross_line_selections_is_ignored() {
+    for (src, sel) in [
+        ("- item", 6..6),
+        ("- [ ]text", 8..8),
+        ("-[ ] text", 9..9),
+        ("1. [ ] text", 11..11),
+        ("- [?] text", 10..10),
+        ("plain", 5..5),
+        ("```\n- [ ] code\n```", 14..14),
+        ("~~~\n- [x] code\n~~~", 14..14),
+        ("- [ ] foo", 2..2),
+        ("- [ ] foo", 0..5),
+        ("- [ ] a\n- [ ] b", 6..10),
+    ] {
+        assert_eq!(
+            applied_task_enter(src, sel.clone()),
+            None,
+            "{src:?} at {sel:?}"
+        );
+    }
+}
+
+#[test]
+fn task_checkboxes_render_larger_on_inactive_lines_only() {
+    let src = "- [ ] open\n- [x] done\n- [~] active";
+    let inactive = preview(src);
+    for (marker, replacement) in [("- [ ] ", "☐ "), ("- [x] ", "☑ "), ("- [~] ", "☐ ")] {
+        let sp = span(src, &inactive.spans, marker);
+        assert_eq!(sp.size, Some(20.0), "{marker:?}");
+        assert_eq!(sp.color, Some(rgb(C.accent)), "{marker:?}");
+        assert!(
+            inactive
+                .replacements
+                .iter()
+                .any(|(r, s)| &src[r.clone()] == marker && s == replacement),
+            "{marker:?} must keep replacing with {replacement:?}"
+        );
+    }
+    let active = compute_live_decorations(src, 0..=0, &C);
+    let sp = span(src, &active.spans, "- [ ] ");
+    assert_eq!(sp.size, None);
+    assert_eq!(sp.color, Some(rgb(C.list_marker)));
+    assert!(active.replacements.iter().all(|(r, _)| r.start >= 11));
+}
+
 #[test]
 fn links_are_clickable_only_in_parsed_link_ranges() {
     let s = "🚀 [猫](https://example.org) `[inline](x)`\n```\n[fenced](y)\n```";

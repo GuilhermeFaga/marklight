@@ -19,7 +19,39 @@ pub(super) fn paste_media(s: &mut AppState, content: &rune::ClipboardContent, tx
     false
 }
 
-fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed) -> El {
+fn enter_task(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Enter || ev.mods != rune::Mods::NONE || !matches!(s.overlay, Overlay::None) {
+        return false;
+    }
+    let plan = {
+        let Some(tab) = s.active_tab_ref() else {
+            return false;
+        };
+        if tab.archived
+            || !matches!(tab.mode, ViewMode::Raw | ViewMode::Preview)
+            || tab.edit.preedit().is_some()
+        {
+            return false;
+        }
+        let (start, end) = tab.edit.range();
+        match markdown::task_enter(&tab.edit.text, start, end) {
+            Some(plan) => plan,
+            None => return false,
+        }
+    };
+    let Some(tab) = s.active_tab_mut() else {
+        return false;
+    };
+    tab.edit.undo_group(|edit| {
+        edit.set_selection(plan.range.start, plan.range.end);
+        edit.insert_user(&plan.insert);
+        edit.set_selection(plan.caret, plan.caret);
+    });
+    s.dispatch(Command::MarkActiveEdited, tx);
+    true
+}
+
+fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiStyle) -> El {
     let c = &s.theme_colors;
     match s.resolve_image(&embed.src) {
         Some(img) if img.is_ready() && img.error().is_none() => {
@@ -263,6 +295,7 @@ pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
                 .caret(ink(c.accent), ink(c.selection_bg))
                 .on_input_paste(paste_media)
                 .on_edit_opt(|s: &mut AppState| s.active_edit_mut())
+                .on_input_key(enter_task)
                 .on_input_change(action(Command::MarkActiveEdited));
             if mode == ViewMode::Preview {
                 input = input
