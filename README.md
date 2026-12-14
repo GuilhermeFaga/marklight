@@ -36,7 +36,7 @@ cargo run
 ./scripts/build-appimage.sh
 ```
 
-Output: `dist/Marklight-0.2.0-x86_64.AppImage`.
+Output: `dist/Marklight-0.3.0-x86_64.AppImage`.
 
 ## Shortcuts
 
