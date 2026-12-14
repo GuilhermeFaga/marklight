@@ -155,7 +155,10 @@ fn sidebar_orders_recent_notes_and_persists_collapse() {
         );
     }
     visible(&rt, "btn-toggle-sidebar");
-    visible(&rt, "btn-settings-top");
+    assert!(
+        rt.find("btn-settings-top").is_none(),
+        "settings only lives in the sidebar footer"
+    );
     assert!(persisted(&rt).sidebar_collapsed);
 
     ctrl(&mut rt, 'b');

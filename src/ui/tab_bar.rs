@@ -105,14 +105,5 @@ pub(super) fn view(s: &AppState) -> El {
                 Command::ToggleArchiveActive,
             ));
     }
-    if s.config.sidebar_collapsed {
-        bar = bar.child(button(
-            c,
-            ui,
-            "btn-settings-top",
-            "Settings",
-            Command::OpenSettings,
-        ));
-    }
     bar
 }
