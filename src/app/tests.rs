@@ -147,6 +147,8 @@ fn media_paste_requires_an_editable_note_before_writing_files() {
     for archived in [false, true] {
         if archived {
             send(&mut s, NewNote);
+            edit(&mut s, "task");
+            send(&mut s, SaveActiveNow);
             let id = s.active_tab.clone().unwrap();
             send(&mut s, ToggleArchiveActive);
             send(&mut s, OpenNote(id));
@@ -168,7 +170,8 @@ fn media_paste_requires_an_editable_note_before_writing_files() {
         }
     }
     let tab = s.active_tab_ref().unwrap();
-    assert!(tab.edit.text.is_empty() && !tab.is_dirty());
+    assert_eq!(tab.edit.text, "task");
+    assert!(!tab.is_dirty());
 }
 
 #[test]
@@ -248,10 +251,11 @@ fn restores_existing_tabs_once_in_order_with_active_fallback() {
 fn navigation_wraps_and_reopening_selects_without_duplication() {
     let f = Fixture::new();
     let mut s = f.load();
+    let mut ids = Vec::new();
     for _ in 0..9 {
         send(&mut s, NewNote);
+        ids.push(s.active_tab.clone().unwrap());
     }
-    let ids = s.config.open_tabs.clone();
     send(&mut s, NextTab);
     assert_eq!(s.active_tab.as_ref(), ids.first());
     send(&mut s, PrevTab);
@@ -266,17 +270,19 @@ fn navigation_wraps_and_reopening_selects_without_duplication() {
     assert_eq!(s.tabs.len(), 9);
     assert_eq!(s.active_tab.as_ref(), Some(&ids[2]));
     send(&mut s, SelectTab(ids[3].clone()));
-    assert_eq!(f.load().active_tab.as_ref(), Some(&ids[3]));
+    let reloaded = f.load();
+    assert!(reloaded.tabs.is_empty() && reloaded.active_tab.is_none());
 }
 
 #[test]
 fn closing_prefers_right_then_left_then_empty_session() {
     let f = Fixture::new();
     let mut s = f.load();
+    let mut ids = Vec::new();
     for _ in 0..3 {
         send(&mut s, NewNote);
+        ids.push(s.active_tab.clone().unwrap());
     }
-    let ids = s.config.open_tabs.clone();
     send(&mut s, SelectTabIndex(1));
     send(&mut s, CloseTab(ids[1].clone()));
     assert_eq!(s.active_tab.as_ref(), ids.last());
@@ -284,7 +290,9 @@ fn closing_prefers_right_then_left_then_empty_session() {
     assert_eq!(s.active_tab.as_ref(), ids.first());
     send(&mut s, CloseActiveTab);
     assert!(s.tabs.is_empty() && s.active_tab.is_none());
-    assert_eq!(f.load().notes.len(), 3);
+    let reloaded = f.load();
+    assert!(reloaded.tabs.is_empty() && reloaded.notes.is_empty());
+    assert_eq!(fs::read_dir(&s.resolved_base_dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -298,7 +306,7 @@ fn autosave_debounces_from_last_edit_and_refreshes_stamp() {
     assert!(!poll(&mut s, 0.25, tx));
     edit(&mut s, "final");
     assert!(!poll(&mut s, 0.74, tx));
-    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    assert!(!path.exists());
     assert!(poll(&mut s, 0.75, tx));
     assert_eq!(fs::read_to_string(&path).unwrap(), "final");
     assert!(!s.tabs[0].is_dirty());
@@ -315,6 +323,8 @@ fn conflicts_stop_retries_and_block_destructive_commands() {
     let f = Fixture::new();
     let mut s = f.load();
     send(&mut s, NewNote);
+    edit(&mut s, "initial");
+    send(&mut s, SaveActiveNow);
     let root = s.resolved_base_dir.clone();
     let path = root.join(&s.tabs[0].id);
     edit(&mut s, "local");
@@ -373,6 +383,7 @@ fn rename_keeps_modal_on_collision_then_migrates_archived_session() {
     let mut s = f.load();
     send(&mut s, NewNote);
     let id = s.tabs[0].id.clone();
+    edit(&mut s, "kept");
     send(&mut s, ToggleArchiveActive);
     send(&mut s, OpenNote(id.clone()));
     fs::write(s.resolved_base_dir.join("taken.md"), "").unwrap();
@@ -642,6 +653,8 @@ fn theme_reload_preserves_unrelated_errors_and_note_content() {
     let paths = f.write_omarchy_colors(OMARCHY_COLORS);
     let mut s = f.load();
     send(&mut s, NewNote);
+    edit(&mut s, "original");
+    send(&mut s, SaveActiveNow);
     let id = s.active_tab.clone().unwrap();
     let note_path = s.resolved_base_dir.join(&id);
     send(&mut s, PasteFiles(vec![f.0.join("missing")]));
@@ -658,7 +671,7 @@ fn theme_reload_preserves_unrelated_errors_and_note_content() {
     send(&mut s, ReloadThemes);
     assert_eq!(s.theme_colors.editor_bg, [0x20, 0x28, 0x30]);
     assert_eq!(s.status_message.as_ref(), Some(&status));
-    assert_eq!(s.active_tab_ref().unwrap().edit.text, "");
+    assert_eq!(s.active_tab_ref().unwrap().edit.text, "original");
 
     send(&mut s, ReloadNotes);
     assert_eq!(s.active_tab_ref().unwrap().edit.text, "changed on disk");
@@ -720,7 +733,7 @@ fn folder_change_flushes_old_session_without_moving_files() {
     edit(&mut s, "stay here");
     let new = f.0.join("new");
     fs::create_dir(&new).unwrap();
-    fs::write(new.join("other.md"), "").unwrap();
+    fs::write(new.join("other.md"), "other").unwrap();
     send(&mut s, OpenSettings);
     *s.settings_folder_input_mut().unwrap() = TextEdit::new(format!(" {} ", old.display()));
     send(&mut s, ApplyBaseDirFromInput);
@@ -738,7 +751,7 @@ fn folder_change_flushes_old_session_without_moving_files() {
 fn residency(s: &AppState) -> Vec<(String, bool, String)> {
     s.tabs
         .iter()
-        .map(|t| (t.id.clone(), t.loaded, t.edit.text.clone()))
+        .map(|t| (t.id.clone(), t.is_loaded(), t.edit.text.clone()))
         .collect()
 }
 
@@ -798,11 +811,11 @@ fn selecting_a_tab_whose_file_vanished_keeps_the_current_buffer() {
     s.config.active_tab = Some("a.md".into());
     storage::save_config(&s.config_path, &s.config).unwrap();
     let mut s = f.load();
-    assert!(s.tabs[0].loaded && !s.tabs[1].loaded);
+    assert!(s.tabs[0].is_loaded() && !s.tabs[1].is_loaded());
     fs::remove_file(s.resolved_base_dir.join("b.md")).unwrap();
     send(&mut s, SelectTab("b.md".into()));
     assert_eq!(s.active_tab.as_deref(), Some("a.md"));
-    assert!(s.tabs[0].loaded);
+    assert!(s.tabs[0].is_loaded());
     assert_eq!(s.tabs[0].edit.text, "body of a.md");
     assert_eq!(s.status_message.unwrap().kind, StatusKind::Error);
 }
@@ -851,7 +864,7 @@ fn startup_drops_unreadable_active_tab_and_falls_back_to_next_valid_tab() {
     let s = f.load();
     assert_eq!(s.active_tab.as_deref(), Some("good.md"));
     assert_eq!(s.tabs.len(), 1);
-    assert!(s.tabs[0].loaded);
+    assert!(s.tabs[0].is_loaded());
     assert_eq!(s.tabs[0].edit.text, "ok");
     assert_eq!(s.status_message.as_ref().unwrap().kind, StatusKind::Error);
     assert_eq!(fs::read(&bad).unwrap(), [0xff, 0xfe, 0xfd]);
@@ -873,8 +886,286 @@ fn closing_active_tab_skips_vanished_neighbor_and_persists() {
     send(&mut s, CloseActiveTab);
     assert_eq!(s.active_tab.as_deref(), Some("c.md"));
     assert_eq!(s.tabs.len(), 1);
-    assert!(s.tabs[0].loaded);
+    assert!(s.tabs[0].is_loaded());
     assert_eq!(s.tabs[0].edit.text, "body of c.md");
     assert_eq!(s.status_message.as_ref().unwrap().kind, StatusKind::Error);
     assert_eq!(f.load().config.open_tabs, ["c.md"]);
+}
+
+#[test]
+fn new_draft_stays_transient_until_first_nonblank_text() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    fs::write(s.resolved_base_dir.join("Untitled.md"), "existing").unwrap();
+    send(&mut s, ReloadNotes);
+    send(&mut s, NewNote);
+    let first = s.active_tab.clone().unwrap();
+    assert_eq!(first, "Untitled 2.md");
+    send(&mut s, NewNote);
+    let second = s.active_tab.clone().unwrap();
+    assert_eq!(second, "Untitled 3.md");
+    for id in [&first, &second] {
+        assert!(!s.resolved_base_dir.join(id).exists());
+    }
+    assert_eq!(s.tabs.len(), 2);
+    assert_eq!(
+        s.notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["Untitled.md"]
+    );
+    assert_eq!(persisted_tabs(&s), (Vec::new(), None));
+
+    edit(&mut s, " \n\t");
+    let tx = &mut rune::Tx::default();
+    poll(&mut s, 1.0, tx);
+    assert!(!s.resolved_base_dir.join(&second).exists());
+    assert!(s.status_message.is_none());
+
+    edit(&mut s, "hello");
+    poll(&mut s, 1.5, tx);
+    let path = s.resolved_base_dir.join(&second);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
+    assert!(!s.tabs[1].is_dirty());
+    assert!(s.tabs[1].disk_stamp().is_some());
+    assert!(s.notes.iter().any(|n| n.id == second));
+    assert_eq!(
+        persisted_tabs(&s),
+        (vec![second.clone()], Some(second.clone()))
+    );
+    assert!(!poll(&mut s, 2.25, tx));
+}
+
+#[test]
+fn blank_draft_close_and_reload_leave_no_artifact() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    edit(&mut s, "   ");
+    let tx = &mut rune::Tx::default();
+    send(&mut s, ReloadThemes);
+    send(&mut s, ReloadNotes);
+    assert!(s.status_message.is_none());
+    send(&mut s, SaveActiveNow);
+    assert!(
+        s.status_message
+            .as_ref()
+            .is_some_and(|m| m.kind == StatusKind::Info)
+    );
+    send(&mut s, CloseActiveTab);
+    assert!(s.tabs.is_empty() && s.active_tab.is_none());
+    assert!(!s.resolved_base_dir.join(&id).exists());
+    assert_eq!(f.load().tabs.len(), 0);
+    assert_eq!(fs::read_dir(&s.resolved_base_dir).unwrap().count(), 0);
+    let quit = on_quit_request(&mut s, tx);
+    assert_eq!(quit, rune::QuitResponse::Quit);
+}
+
+#[test]
+fn clearing_saved_note_deletes_file_and_keeps_blank_draft() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    edit(&mut s, "saved");
+    send(&mut s, SaveActiveNow);
+    let path = s.resolved_base_dir.join(&id);
+    assert!(path.is_file());
+
+    edit(&mut s, "  \n");
+    let tx = &mut rune::Tx::default();
+    assert!(poll(&mut s, 0.5, tx));
+    assert!(!path.exists());
+    assert_eq!(s.active_tab.as_deref(), Some(id.as_str()));
+    assert!(s.tabs[0].is_draft());
+    assert!(!s.tabs[0].is_dirty());
+    assert!(s.notes.is_empty() && s.visible_notes().is_empty());
+    assert_eq!(persisted_tabs(&s), (Vec::new(), None));
+
+    fs::write(&path, "external").unwrap();
+    edit(&mut s, "local again");
+    poll(&mut s, 1.0, tx);
+    assert_eq!(s.status_message.as_ref().unwrap().kind, StatusKind::Error);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    assert_eq!(s.tabs[0].edit.text, "local again");
+    assert!(s.tabs[0].is_dirty());
+}
+
+#[test]
+fn clearing_saved_note_conflict_blocks_delete() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    edit(&mut s, "saved");
+    send(&mut s, SaveActiveNow);
+    let path = s.resolved_base_dir.join(&id);
+
+    edit(&mut s, "");
+    fs::write(&path, "external!").unwrap();
+    let tx = &mut rune::Tx::default();
+    assert!(poll(&mut s, 1.0, tx));
+    assert_eq!(s.status_message.as_ref().unwrap().kind, StatusKind::Error);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external!");
+    assert_eq!(s.tabs.len(), 1);
+    assert!(s.tabs[0].disk_stamp().is_some());
+    send(&mut s, SaveActiveNow);
+    send(&mut s, CloseActiveTab);
+    assert_eq!(s.tabs.len(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external!");
+}
+
+fn persisted_tabs(s: &AppState) -> (Vec<String>, Option<String>) {
+    match storage::load_config(&s.config_path) {
+        Ok(config) => (config.open_tabs, config.active_tab),
+        Err(_) => panic!("config did not load"),
+    }
+}
+
+#[test]
+fn existing_blank_files_are_hidden_from_notes_and_session_restore() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    let base = s.resolved_base_dir.clone();
+    for (name, content) in [
+        ("empty.md", ""),
+        ("spaces.md", " \n\t"),
+        ("empty-archive.md", ""),
+        ("full.md", "content"),
+    ] {
+        fs::write(base.join(name), content).unwrap();
+    }
+    s.config.open_tabs = ["empty.md", "spaces.md", "full.md"]
+        .map(String::from)
+        .into();
+    s.config.active_tab = Some("empty.md".into());
+    s.config
+        .archived_files
+        .insert(base.canonicalize().unwrap().join("empty-archive.md"));
+    storage::save_config(&s.config_path, &s.config).unwrap();
+
+    let mut s = f.load();
+    assert_eq!(s.notes.len(), 1);
+    assert_eq!(s.notes[0].id, "full.md");
+    assert_eq!(s.tabs.len(), 1);
+    assert_eq!(s.tabs[0].id, "full.md");
+    assert_eq!(s.active_tab.as_deref(), Some("full.md"));
+    assert_eq!(s.tabs[0].edit.text, "content");
+    assert!(s.status_message.is_none());
+    send(&mut s, SetSidebarFilter(SidebarFilter::Archived));
+    assert!(s.visible_notes().is_empty());
+    send(&mut s, SetSidebarFilter(SidebarFilter::Active));
+    assert_eq!(s.visible_notes().len(), 1);
+    assert_eq!(f.load().tabs.len(), 1);
+}
+
+#[test]
+fn archiving_blank_draft_discards_it_without_archiving() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    edit(&mut s, "  ");
+    send(&mut s, ToggleArchiveActive);
+    assert!(s.tabs.is_empty() && s.active_tab.is_none());
+    assert!(!s.resolved_base_dir.join(&id).exists());
+    assert!(s.config.archived_files.is_empty());
+    send(&mut s, SetSidebarFilter(SidebarFilter::Archived));
+    assert!(s.visible_notes().is_empty());
+    let reloaded = f.load();
+    assert!(reloaded.config.archived_files.is_empty());
+    assert!(reloaded.notes.is_empty() && reloaded.tabs.is_empty());
+}
+
+#[test]
+fn rename_blank_draft_stays_virtual_until_text() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let draft = s.active_tab.clone().unwrap();
+    fs::write(s.resolved_base_dir.join("taken.md"), "").unwrap();
+    send(&mut s, StartRenameActive);
+    *s.rename_input_mut().unwrap() = TextEdit::new("taken".to_owned());
+    send(&mut s, CommitRename);
+    assert!(matches!(&s.overlay, Overlay::Rename(m) if m.error.is_some()));
+    assert_eq!(s.active_tab.as_deref(), Some(draft.as_str()));
+    assert_eq!(
+        fs::read_to_string(s.resolved_base_dir.join("taken.md")).unwrap(),
+        ""
+    );
+
+    *s.rename_input_mut().unwrap() = TextEdit::new("renamed".to_owned());
+    send(&mut s, CommitRename);
+    assert_eq!(s.active_tab.as_deref(), Some("renamed.md"));
+    assert!(s.active_tab_ref().unwrap().is_draft());
+    assert!(s.notes.is_empty());
+    assert!(!s.resolved_base_dir.join("renamed.md").exists());
+    assert!(!s.resolved_base_dir.join(&draft).exists());
+
+    edit(&mut s, "content");
+    send(&mut s, SaveActiveNow);
+    assert_eq!(
+        fs::read_to_string(s.resolved_base_dir.join("renamed.md")).unwrap(),
+        "content"
+    );
+    assert_eq!(s.visible_notes().len(), 1);
+}
+
+#[test]
+fn renaming_saved_note_onto_open_draft_is_rejected() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    fs::write(s.resolved_base_dir.join("Alpha.md"), "alpha").unwrap();
+    send(&mut s, ReloadNotes);
+    send(&mut s, NewNote);
+    let draft = s.active_tab.clone().unwrap();
+    send(&mut s, OpenNote("Alpha.md".into()));
+    assert_eq!(s.active_tab.as_deref(), Some("Alpha.md"));
+
+    send(&mut s, StartRenameActive);
+    *s.rename_input_mut().unwrap() = TextEdit::new(strip_md_extension(&draft).to_owned());
+    send(&mut s, CommitRename);
+    assert!(matches!(&s.overlay, Overlay::Rename(m) if m.error.is_some()));
+    assert_eq!(s.active_tab.as_deref(), Some("Alpha.md"));
+    assert_eq!(s.tabs.iter().filter(|tab| tab.id == "Alpha.md").count(), 1);
+    assert_eq!(s.tabs.iter().filter(|tab| tab.id == draft).count(), 1);
+    assert_eq!(
+        fs::read_to_string(s.resolved_base_dir.join("Alpha.md")).unwrap(),
+        "alpha"
+    );
+
+    *s.rename_input_mut().unwrap() = TextEdit::new("Beta".to_owned());
+    send(&mut s, CommitRename);
+    assert_eq!(s.active_tab.as_deref(), Some("Beta.md"));
+    assert!(s.resolved_base_dir.join("Beta.md").is_file());
+    assert!(!s.resolved_base_dir.join("Alpha.md").exists());
+    assert_eq!(s.tabs.len(), 2);
+    assert!(!s.resolved_base_dir.join(&draft).exists());
+}
+
+#[test]
+fn blank_draft_quit_and_folder_switch_discard_cleanly() {
+    let f = Fixture::new();
+    let mut s = f.load();
+    let tx = &mut rune::Tx::default();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    edit(&mut s, " \n");
+    assert_eq!(on_quit_request(&mut s, tx), rune::QuitResponse::Quit);
+    assert!(s.status_message.is_none());
+    assert!(!s.resolved_base_dir.join(&id).exists());
+
+    let next = f.0.join("next");
+    fs::create_dir(&next).unwrap();
+    fs::write(next.join("kept.md"), "kept").unwrap();
+    send(&mut s, ApplyBaseDir(next.clone()));
+    assert!(s.tabs.is_empty() && s.active_tab.is_none());
+    assert!(!next.join(&id).exists());
+    assert_eq!(s.notes.len(), 1);
+
+    send(&mut s, NewNote);
+    let draft = s.active_tab.clone().unwrap();
+    send(&mut s, ApplyBaseDir(f.0.join("notes")));
+    assert!(s.tabs.is_empty() && s.active_tab.is_none());
+    assert!(!next.join(&draft).exists());
+    assert_eq!(fs::read_dir(&next).unwrap().count(), 1);
 }

@@ -112,7 +112,9 @@ pub fn init_with_paths_and_omarchy(
         clock_secs: 0.0,
     };
     for id in std::mem::take(&mut state.config.open_tabs) {
-        let _ = state.load_tab(&id);
+        if state.notes.iter().any(|note| note.id == id) {
+            let _ = state.load_tab(&id);
+        }
     }
     let preferred = state
         .config
@@ -235,18 +237,13 @@ impl AppState {
                 self.select(id)?;
             }
             NewNote => {
-                let (id, disk) = storage::create_untitled_note(&self.resolved_base_dir)?;
+                let reserved: Vec<NoteId> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+                let id = storage::next_untitled_id(&self.resolved_base_dir, &reserved)?;
                 self.config.archived_files.remove(&self.key(&id));
-                self.tabs.push(TabState::new(
-                    id.clone(),
-                    String::new(),
-                    self.config.default_mode,
-                    disk,
-                    false,
-                ));
+                self.tabs
+                    .push(TabState::draft(id.clone(), self.config.default_mode));
                 self.filter = SidebarFilter::Active;
                 self.select(id)?;
-                self.rescan()?;
             }
             SelectTab(id) => self.select(id)?,
             SelectTabIndex(idx) => {
@@ -589,8 +586,18 @@ impl AppState {
     }
 
     fn sync_session(&mut self) {
-        self.config.open_tabs = self.tabs.iter().map(|t| t.id.clone()).collect();
-        self.config.active_tab.clone_from(&self.active_tab);
+        self.config.open_tabs = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.persists_in_session())
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.config.active_tab = self.active_tab.as_ref().and_then(|id| {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == *id && tab.persists_in_session())
+                .map(|_| id.clone())
+        });
     }
 
     fn persist(&mut self) -> StorageResult<()> {
@@ -630,14 +637,13 @@ impl AppState {
         let Some(i) = self.index(id) else {
             return Ok(());
         };
-        if self.tabs[i].loaded {
+        if self.tabs[i].is_loaded() {
             return Ok(());
         }
         let (text, disk) = storage::load_note(&self.resolved_base_dir, id)?;
         let tab = &mut self.tabs[i];
         tab.edit = TextEdit::new(text);
-        tab.disk = disk;
-        tab.loaded = true;
+        tab.backing = TabBacking::Loaded(disk);
         Ok(())
     }
 
@@ -699,11 +705,20 @@ impl AppState {
     fn set_archived(&mut self, id: &str, archived: bool) -> StorageResult<()> {
         let key = self.key(id);
         let action = if archived {
-            if let Some(i) = self.index(id) {
+            let archived_note = if let Some(i) = self.index(id) {
+                self.save_tab_by_id(id)?;
+                let keep = self.tabs[i].persists_in_session();
                 self.remove_tab(i)?;
+                keep
+            } else {
+                self.notes.iter().any(|note| note.id == id)
+            };
+            if archived_note {
+                self.config.archived_files.insert(key);
+                "Archived"
+            } else {
+                "Discarded blank draft"
             }
-            self.config.archived_files.insert(key);
-            "Archived"
         } else {
             self.config.archived_files.remove(&key);
             if let Some(i) = self.index(id) {
@@ -735,7 +750,23 @@ impl AppState {
         };
         let (target, name) = (m.target.clone(), m.input.text.clone());
         self.save_tab_by_id(&target)?;
-        let (id, old, new) = storage::rename_note(&self.resolved_base_dir, &target, &name)?;
+        let id = storage::validate_note_name(&name)?;
+        if id != target && self.tabs.iter().any(|tab| tab.id == id) {
+            return Err(storage::StorageError::AlreadyExists(id));
+        }
+        let (id, old, new) = if self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == target && tab.is_draft())
+        {
+            if id != target && std::fs::symlink_metadata(self.resolved_base_dir.join(&id)).is_ok() {
+                return Err(storage::StorageError::AlreadyExists(id));
+            }
+            let new = self.key(&id);
+            (id, self.key(&target), new)
+        } else {
+            storage::rename_note(&self.resolved_base_dir, &target, &name)?
+        };
         if let Some(i) = self.index(&target) {
             self.tabs[i].id = id.clone();
         }
@@ -783,14 +814,16 @@ impl AppState {
         self.rescan()?;
         if let Some(i) = self.active_tab.as_deref().and_then(|id| self.index(id)) {
             let tab = &mut self.tabs[i];
-            if !tab.is_dirty() {
+            if !tab.is_dirty()
+                && let TabBacking::Loaded(_) = tab.backing
+            {
                 let (text, disk) = storage::load_note(&self.resolved_base_dir, &tab.id)?;
                 if text != tab.edit.text {
                     tab.edit = TextEdit::new(text);
                     tab.revision += 1;
                     tab.saved_revision = tab.revision;
                 }
-                tab.disk = disk;
+                tab.backing = TabBacking::Loaded(disk);
             }
         }
         Ok(())
@@ -817,28 +850,58 @@ impl AppState {
     }
 
     fn flush_matching(&mut self, include: impl Fn(&TabState) -> bool) -> StorageResult<bool> {
+        let base_dir = self.resolved_base_dir.clone();
         let mut saved = false;
+        let mut session_changed = false;
         let mut error = None;
         for tab in &mut self.tabs {
             if !tab.is_dirty() || !include(tab) {
                 continue;
             }
             tab.dirty_since = None;
-            match storage::save_note(
-                &self.resolved_base_dir,
-                &tab.id,
-                &tab.edit.text,
-                Some(tab.disk),
-            ) {
-                Ok(disk) => {
-                    tab.disk = disk;
+            let id = tab.id.clone();
+            let blank = tab.is_blank();
+            let outcome = match tab.backing {
+                TabBacking::Draft => {
+                    if blank {
+                        Ok((false, false))
+                    } else {
+                        let text = tab.edit.text.clone();
+                        storage::create_note_exclusive(&base_dir, &id, &text).map(|stamp| {
+                            tab.backing = TabBacking::Loaded(stamp);
+                            (true, true)
+                        })
+                    }
+                }
+                TabBacking::Loaded(stamp) => {
+                    if blank {
+                        storage::delete_note(&base_dir, &id, stamp).map(|()| {
+                            tab.backing = TabBacking::Draft;
+                            (true, true)
+                        })
+                    } else {
+                        let text = tab.edit.text.clone();
+                        storage::save_note(&base_dir, &id, &text, Some(stamp)).map(|stamp| {
+                            tab.backing = TabBacking::Loaded(stamp);
+                            (true, false)
+                        })
+                    }
+                }
+                TabBacking::Unloaded(_) => Ok((false, false)),
+            };
+            match outcome {
+                Ok((wrote, changed_session)) => {
                     tab.saved_revision = tab.revision;
-                    saved = true;
+                    saved |= wrote;
+                    session_changed |= changed_session;
                 }
                 Err(e) => {
                     error.get_or_insert(e);
                 }
             }
+        }
+        if session_changed {
+            self.persist()?;
         }
         if saved {
             self.rescan()?;

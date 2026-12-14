@@ -198,14 +198,67 @@ fn new_button_and_empty_strip_double_click_create_distinct_notes() {
     let (_dir, mut rt) = launch();
     rt.click("tab-new");
     active(&rt, "Untitled.md");
+    assert!(rt.find("note-Untitled.md").is_none());
     rt.click("tab-bar-empty");
     assert_eq!(rt.state.tabs.len(), 1);
     rt.click("tab-bar-empty");
     active(&rt, "Untitled 2.md");
     assert_eq!(rt.state.tabs.len(), 2);
     for name in ["Untitled.md", "Untitled 2.md"] {
-        assert!(rt.state.resolved_base_dir.join(name).is_file());
+        assert!(!rt.state.resolved_base_dir.join(name).exists());
     }
+    assert!(persisted(&rt).open_tabs.is_empty());
+    assert_eq!(persisted(&rt).active_tab, None);
+}
+
+#[test]
+fn blank_draft_typing_creates_note_and_clearing_removes_it() {
+    let (_dir, mut rt) = launch();
+    let base = rt.state.resolved_base_dir.clone();
+    rt.click("tab-new");
+    active(&rt, "Untitled.md");
+    assert!(!base.join("Untitled.md").exists());
+    assert!(rt.find("note-Untitled.md").is_none());
+    assert!(persisted(&rt).open_tabs.is_empty());
+    assert_eq!(persisted(&rt).active_tab, None);
+
+    replace(&mut rt, "editor-preview-Untitled.md", "hello");
+    assert!(rt.state.active_tab_ref().unwrap().is_dirty());
+    assert!(!base.join("Untitled.md").exists());
+    for _ in 0..12 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        fs::read_to_string(base.join("Untitled.md")).unwrap(),
+        "hello"
+    );
+    visible(&rt, "note-Untitled.md");
+    let config = persisted(&rt);
+    assert_eq!(config.open_tabs, ["Untitled.md"]);
+    assert_eq!(config.active_tab.as_deref(), Some("Untitled.md"));
+
+    replace(&mut rt, "editor-preview-Untitled.md", "   ");
+    for _ in 0..12 {
+        rt.frame(0.05);
+    }
+    assert!(!base.join("Untitled.md").exists());
+    assert!(rt.find("note-Untitled.md").is_none());
+    active(&rt, "Untitled.md");
+    assert!(rt.state.active_tab_ref().unwrap().is_draft());
+    let config = persisted(&rt);
+    assert!(config.open_tabs.is_empty());
+    assert_eq!(config.active_tab, None);
+
+    replace(&mut rt, "editor-preview-Untitled.md", "back");
+    for _ in 0..12 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        fs::read_to_string(base.join("Untitled.md")).unwrap(),
+        "back"
+    );
+    visible(&rt, "note-Untitled.md");
+    assert_eq!(persisted(&rt).active_tab.as_deref(), Some("Untitled.md"));
 }
 
 #[test]

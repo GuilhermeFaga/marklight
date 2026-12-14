@@ -123,6 +123,21 @@ pub struct DiskStamp {
     pub len: u64,
 }
 
+pub fn is_blank_content(content: &str) -> bool {
+    content.trim().is_empty()
+}
+
+/// Whether a tab is backed by a file on disk, and whether its buffer is resident.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabBacking {
+    /// Saved note whose bytes are loaded into `edit`.
+    Loaded(DiskStamp),
+    /// Saved note whose bytes remain on disk until the tab is selected.
+    Unloaded(DiskStamp),
+    /// Transient in-memory draft with no file on disk.
+    Draft,
+}
+
 #[derive(Clone, Debug)]
 pub struct TabState {
     pub id: NoteId,
@@ -130,11 +145,9 @@ pub struct TabState {
     pub mode: ViewMode,
     pub revision: u64,
     pub saved_revision: u64,
-    pub disk: DiskStamp,
+    pub backing: TabBacking,
     pub dirty_since: Option<f64>,
     pub archived: bool,
-    /// Whether `edit` holds the note's bytes; inactive tabs stay on disk until selected.
-    pub loaded: bool,
 }
 
 impl TabState {
@@ -151,10 +164,9 @@ impl TabState {
             mode: if archived { ViewMode::Read } else { mode },
             revision: 0,
             saved_revision: 0,
-            disk,
+            backing: TabBacking::Loaded(disk),
             dirty_since: None,
             archived,
-            loaded: true,
         }
     }
 
@@ -166,17 +178,59 @@ impl TabState {
             mode: if archived { ViewMode::Read } else { mode },
             revision: 0,
             saved_revision: 0,
-            disk,
+            backing: TabBacking::Unloaded(disk),
             dirty_since: None,
             archived,
-            loaded: false,
+        }
+    }
+
+    /// A blank draft that exists only in memory until its first non-blank save.
+    pub fn draft(id: NoteId, mode: ViewMode) -> Self {
+        Self {
+            id,
+            edit: rune::TextEdit::new(String::new()),
+            mode,
+            revision: 0,
+            saved_revision: 0,
+            backing: TabBacking::Draft,
+            dirty_since: None,
+            archived: false,
         }
     }
 
     /// Release the buffer, keeping the note's identity, mode and disk fingerprint.
     pub fn unload(&mut self) {
-        self.edit = rune::TextEdit::new(String::new());
-        self.loaded = false;
+        if let TabBacking::Loaded(stamp) = self.backing
+            && !self.is_blank()
+        {
+            self.edit = rune::TextEdit::new(String::new());
+            self.backing = TabBacking::Unloaded(stamp);
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        !matches!(self.backing, TabBacking::Unloaded(_))
+    }
+
+    pub fn is_draft(&self) -> bool {
+        matches!(self.backing, TabBacking::Draft)
+    }
+
+    pub fn disk_stamp(&self) -> Option<DiskStamp> {
+        match self.backing {
+            TabBacking::Loaded(stamp) | TabBacking::Unloaded(stamp) => Some(stamp),
+            TabBacking::Draft => None,
+        }
+    }
+
+    /// A loaded buffer whose text has no non-whitespace content.
+    pub fn is_blank(&self) -> bool {
+        self.is_loaded() && is_blank_content(&self.edit.text)
+    }
+
+    /// Blank buffers and file-less drafts are absent from the persisted session.
+    pub fn persists_in_session(&self) -> bool {
+        self.disk_stamp().is_some() && !self.is_blank()
     }
 
     pub fn is_dirty(&self) -> bool {

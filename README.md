@@ -12,6 +12,7 @@ Minimal, lightweight Markdown notepad built with Rust and [Rune](https://github.
 - Base16 YAML themes (8 built-in schemes plus drop-in files in `~/.config/marklight/themes/`), with automatic Omarchy desktop theme adaptation.
 - Configurable base folder (default `~/Documents/Marklight`).
 - Multi-tab editing with middle-click close, double-click new note, and keyboard shortcuts.
+- Transient blank drafts: new tabs stay in memory and out of the file list and saved session until you type non-whitespace text; clearing a saved note removes its file once autosaved, and existing empty files are hidden.
 
 ## Themes and Omarchy
 

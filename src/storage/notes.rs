@@ -1,9 +1,9 @@
 use super::{StorageError, StorageResult, atomic_write, existing_metadata};
-use crate::domain::{DiskStamp, NoteEntry, NoteId};
+use crate::domain::{DiskStamp, NoteEntry, NoteId, is_blank_content};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -47,6 +47,9 @@ pub fn scan_notes(base_dir: &Path, archived: &BTreeSet<PathBuf>) -> StorageResul
         if id.starts_with('.') || !markdown(&id) || !entry.file_type()?.is_file() {
             continue;
         }
+        if fs::read_to_string(entry.path()).is_ok_and(|content| is_blank_content(&content)) {
+            continue;
+        }
         notes.push(NoteEntry {
             archived: archived.contains(&base.join(&id)),
             id,
@@ -86,7 +89,8 @@ fn stamp(meta: &fs::Metadata) -> io::Result<DiskStamp> {
     })
 }
 
-pub fn create_untitled_note(base_dir: &Path) -> StorageResult<(NoteId, DiskStamp)> {
+/// Pick the first untitled id not on disk or already used by an open tab.
+pub fn next_untitled_id(base_dir: &Path, reserved: &[NoteId]) -> StorageResult<NoteId> {
     let mut n = 1u64;
     loop {
         let id = if n == 1 {
@@ -94,15 +98,58 @@ pub fn create_untitled_note(base_dir: &Path) -> StorageResult<(NoteId, DiskStamp
         } else {
             format!("Untitled {n}.md")
         };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(base_dir.join(&id))
+        if !reserved.iter().any(|open| open == &id)
+            && existing_metadata(&base_dir.join(&id))?.is_none()
         {
-            Ok(file) => return Ok((id, stamp(&file.metadata()?)?)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
-            Err(e) => return Err(e.into()),
+            return Ok(id);
         }
+        n += 1;
+    }
+}
+
+/// Create a new note without ever replacing an existing path.
+pub fn create_note_exclusive(base_dir: &Path, id: &str, content: &str) -> StorageResult<DiskStamp> {
+    let path = note_path(base_dir, id)?;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(StorageError::AlreadyExists(id.into()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    if let Err(e) = result {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e.into());
+    }
+    Ok(stamp(&file.metadata()?)?)
+}
+
+/// Remove a note only while it still matches the expected fingerprint.
+pub fn delete_note(base_dir: &Path, id: &str, expected: DiskStamp) -> StorageResult<()> {
+    let path = note_path(base_dir, id)?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() {
+        return Err(StorageError::InvalidName(id.into()));
+    }
+    if stamp(&meta)? != expected {
+        return Err(StorageError::ExternalConflict { id: id.into() });
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 

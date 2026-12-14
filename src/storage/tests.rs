@@ -207,7 +207,10 @@ fn flat_scan_orders_ties_and_matches_absolute_archives() {
         "abc🙂",
     ] {
         let seconds = if name == "z.md" { 200 } else { 100 };
-        fs::File::create(base.join(name))
+        fs::write(base.join(name), "body").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(base.join(name))
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
             .unwrap();
@@ -231,18 +234,44 @@ fn flat_scan_orders_ties_and_matches_absolute_archives() {
 }
 
 #[test]
-fn untitled_creation_never_truncates_existing_notes() {
+fn untitled_ids_reserve_existing_files_and_open_drafts_and_create_exclusively() {
     let dir = Dir::new();
-    fs::write(dir.0.join("Untitled.md"), "original").unwrap();
-    for expected in ["Untitled 2.md", "Untitled 3.md"] {
-        let (id, stamp) = create_untitled_note(&dir.0).unwrap();
-        assert_eq!(id, expected);
-        assert_eq!(load_note(&dir.0, &id).unwrap(), (String::new(), stamp));
-    }
+    let base = &dir.0;
+    fs::write(base.join("Untitled.md"), "original").unwrap();
+    let reserved = ["Untitled 2.md".to_owned()];
+    let id = next_untitled_id(base, &reserved).unwrap();
+    assert_eq!(id, "Untitled 3.md");
+    assert!(!base.join(&id).exists());
+    let stamp = create_note_exclusive(base, &id, "hello").unwrap();
+    assert_eq!(load_note(base, &id).unwrap(), ("hello".into(), stamp));
+    assert!(matches!(
+        create_note_exclusive(base, &id, "replace"),
+        Err(StorageError::AlreadyExists(existing)) if existing == id
+    ));
+    assert_eq!(fs::read_to_string(base.join(&id)).unwrap(), "hello");
     assert_eq!(
-        fs::read_to_string(dir.0.join("Untitled.md")).unwrap(),
+        fs::read_to_string(base.join("Untitled.md")).unwrap(),
         "original"
     );
+    assert_eq!(next_untitled_id(base, &[]).unwrap(), "Untitled 2.md");
+    assert_eq!(fs::read_dir(base).unwrap().count(), 2);
+}
+
+#[test]
+fn delete_note_requires_the_expected_fingerprint() {
+    let dir = Dir::new();
+    let base = &dir.0;
+    let stamp = create_note_exclusive(base, "note.md", "keep").unwrap();
+    let path = base.join("note.md");
+    fs::write(&path, "external").unwrap();
+    assert!(matches!(
+        delete_note(base, "note.md", stamp),
+        Err(StorageError::ExternalConflict { id }) if id == "note.md"
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    let current = stat_note(base, "note.md").unwrap();
+    delete_note(base, "note.md", current).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -263,15 +292,17 @@ fn names_preserve_unicode_and_reject_unsafe_components() {
 fn save_replaces_file_and_refuses_stale_edits() {
     let dir = Dir::new();
     let base = &dir.0;
-    let (id, stamp) = create_untitled_note(base).unwrap();
-    let path = base.join(&id);
+    let id = "note.md";
+    create_note_exclusive(base, id, "").unwrap();
+    let path = base.join(id);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
+    let stamp = stat_note(base, id).unwrap();
     let original = fs::File::open(&path).unwrap();
-    let saved = save_note(base, &id, "hello", Some(stamp)).unwrap();
+    let saved = save_note(base, id, "hello", Some(stamp)).unwrap();
     assert_eq!(original.metadata().unwrap().len(), 0);
     #[cfg(unix)]
     {
@@ -281,17 +312,17 @@ fn save_replaces_file_and_refuses_stale_edits() {
             0o600
         );
     }
-    assert_eq!(load_note(base, &id).unwrap(), ("hello".into(), saved));
+    assert_eq!(load_note(base, id).unwrap(), ("hello".into(), saved));
     fs::write(&path, "other").unwrap();
     fs::File::open(&path)
         .unwrap()
         .set_modified(UNIX_EPOCH)
         .unwrap();
     assert!(
-        matches!(save_note(base,&id,"overwrite",Some(saved)), Err(StorageError::ExternalConflict{id: conflict}) if conflict == id)
+        matches!(save_note(base,id,"overwrite",Some(saved)), Err(StorageError::ExternalConflict{id: conflict}) if conflict == id)
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), "other");
-    save_note(base, &id, "forced", None).unwrap();
+    save_note(base, id, "forced", None).unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "forced");
     assert_eq!(fs::read_dir(base).unwrap().count(), 1);
 }
@@ -313,4 +344,28 @@ fn rename_returns_archive_keys_and_preserves_collisions() {
     assert_eq!(new, base.canonicalize().unwrap().join("c.md"));
     assert_eq!(fs::read_to_string(&new).unwrap(), "a");
     assert_eq!(rename_note(base, &id, "c").unwrap(), (id, new.clone(), new));
+}
+
+#[test]
+fn scan_hides_blank_and_whitespace_only_notes() {
+    let dir = Dir::new();
+    let base = &dir.0;
+    for (name, content) in [
+        ("empty.md", ""),
+        ("spaces.md", " \n\t\r "),
+        ("content.md", "hello"),
+    ] {
+        fs::write(base.join(name), content).unwrap();
+    }
+    let archived = [
+        base.canonicalize().unwrap().join("empty.md"),
+        base.canonicalize().unwrap().join("spaces.md"),
+    ]
+    .into();
+    let notes = scan_notes(base, &archived).unwrap();
+    assert_eq!(
+        notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["content.md"]
+    );
+    assert!(!notes[0].archived);
 }
