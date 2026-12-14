@@ -19,22 +19,63 @@ pub fn initial_state() -> AppState {
 
 fn discover(
     dir: &Path,
-    id: &str,
+    config: &AppConfig,
+    omarchy_paths: &themes::OmarchyPaths,
+    previous_omarchy: Option<&themes::OmarchyTheme>,
     errors: &mut Vec<String>,
-) -> (Vec<ThemeDefinition>, ThemeDefinition) {
+) -> (
+    Vec<ThemeDefinition>,
+    ThemeDefinition,
+    Option<themes::OmarchyTheme>,
+) {
     let discovery = themes::discover_themes(dir);
     errors.extend(discovery.errors);
-    let theme = themes::resolve_theme(&discovery.themes, id).clone();
-    if theme.id != id {
-        errors.push(format!("Theme {id} not found; using {}", theme.name));
+    let mut themes = discovery.themes;
+    let follow = config.follows_omarchy();
+    let collision = themes.iter().any(|theme| theme.id == OMARCHY_THEME_ID);
+    let mut omarchy_theme = None;
+    if !collision {
+        match themes::discover_omarchy(omarchy_paths) {
+            Ok(found) => omarchy_theme = found,
+            Err(error) => {
+                if follow {
+                    errors.push(error);
+                    omarchy_theme = previous_omarchy.cloned();
+                }
+            }
+        }
+        if let Some(omarchy) = &omarchy_theme {
+            themes.push(omarchy.definition.clone());
+        }
     }
-    (discovery.themes, theme)
+    let desired = if !collision && follow && omarchy_theme.is_some() {
+        OMARCHY_THEME_ID.to_owned()
+    } else if !collision && follow && config.theme == OMARCHY_THEME_ID {
+        DEFAULT_THEME_ID.to_owned()
+    } else {
+        config.theme.clone()
+    };
+    let theme = themes::resolve_theme(&themes, &desired).clone();
+    if theme.id != desired && desired != OMARCHY_THEME_ID {
+        errors.push(format!("Theme {desired} not found; using {}", theme.name));
+    }
+    (themes, theme, omarchy_theme)
 }
 
 pub fn init_with_paths(config_path: PathBuf, themes_dir: PathBuf) -> AppState {
+    init_with_paths_and_omarchy(config_path, themes_dir, themes::OmarchyPaths::from_env())
+}
+
+pub fn init_with_paths_and_omarchy(
+    config_path: PathBuf,
+    themes_dir: PathBuf,
+    omarchy_paths: themes::OmarchyPaths,
+) -> AppState {
     let mut errors = Vec::new();
+    let mut unrelated_error = false;
     let config = storage::load_config(&config_path).unwrap_or_else(|e| {
         errors.push(e.to_string());
+        unrelated_error = true;
         AppConfig::default()
     });
     let resolved_base_dir = storage::expand_tilde(&config.base_dir);
@@ -42,12 +83,12 @@ pub fn init_with_paths(config_path: PathBuf, themes_dir: PathBuf) -> AppState {
         .and_then(|_| storage::scan_notes(&resolved_base_dir, &config.archived_files))
         .unwrap_or_else(|e| {
             errors.push(e.to_string());
+            unrelated_error = true;
             Vec::new()
         });
-    let (themes, theme) = discover(&themes_dir, &config.theme, &mut errors);
-    let theme_colors = themes::compute_colors(&theme);
-    let kit = themes::build_kit(&theme_colors);
-    let markdown_style = themes::build_markdown_style(&theme_colors, &kit);
+    let (themes, theme, omarchy_theme) =
+        discover(&themes_dir, &config, &omarchy_paths, None, &mut errors);
+    let (theme_colors, kit, markdown_style) = themes::build_theme(&theme, omarchy_theme.as_ref());
     let mut state = AppState {
         config_path,
         themes_dir,
@@ -59,6 +100,8 @@ pub fn init_with_paths(config_path: PathBuf, themes_dir: PathBuf) -> AppState {
         filter: SidebarFilter::Active,
         themes,
         theme,
+        omarchy_theme,
+        omarchy_paths,
         theme_colors,
         kit,
         markdown_style,
@@ -97,12 +140,15 @@ pub fn init_with_paths(config_path: PathBuf, themes_dir: PathBuf) -> AppState {
                     state.tabs.remove(idx);
                 }
                 errors.push(err.to_string());
+                unrelated_error = true;
             }
         }
     }
     state.sync_session();
-    if !errors.is_empty() {
+    if unrelated_error {
         state.set_error(errors.join("; "));
+    } else if !errors.is_empty() {
+        state.set_theme_error(errors.join("; "));
     }
     state
 }
@@ -368,13 +414,53 @@ impl AppState {
                 })
             }
             SelectTheme(id) => {
-                if let Some(theme) = self.themes.iter().find(|t| t.id == id) {
-                    self.theme = theme.clone();
-                    self.refresh_palette();
-                    self.config.theme = id;
-                    self.persist()?;
+                let has_omarchy_dropin = self.omarchy_theme.is_none()
+                    && self.themes.iter().any(|theme| theme.id == OMARCHY_THEME_ID);
+                let select_dropin = id != OMARCHY_THEME_ID || has_omarchy_dropin;
+                if select_dropin {
+                    if let Some(theme) = self.themes.iter().find(|t| t.id == id).cloned() {
+                        self.theme = theme;
+                        self.config.follow_omarchy = Some(false);
+                        self.config.theme = id;
+                        self.clear_theme_error();
+                        self.refresh_palette();
+                        self.persist()?;
+                    } else {
+                        self.set_theme_error(format!("Theme {id} not found"));
+                    }
                 } else {
-                    self.set_error(format!("Theme {id} not found"));
+                    let mut config = self.config.clone();
+                    config.theme = OMARCHY_THEME_ID.to_owned();
+                    config.follow_omarchy = Some(true);
+                    let mut errors = Vec::new();
+                    let (themes, theme, omarchy_theme) = discover(
+                        &self.themes_dir,
+                        &config,
+                        &self.omarchy_paths,
+                        self.omarchy_theme.as_ref(),
+                        &mut errors,
+                    );
+                    if let Some(omarchy_theme) = omarchy_theme {
+                        self.themes = themes;
+                        self.theme = theme;
+                        self.omarchy_theme = Some(omarchy_theme);
+                        self.config.follow_omarchy = Some(true);
+                        self.config.theme = OMARCHY_THEME_ID.to_owned();
+                        self.refresh_palette();
+                        if !errors.is_empty() {
+                            self.set_theme_error(errors.join("; "));
+                        } else {
+                            self.clear_theme_error();
+                        }
+                        self.persist()?;
+                    } else {
+                        let message = if errors.is_empty() {
+                            "Omarchy theme not found".to_owned()
+                        } else {
+                            errors.join("; ")
+                        };
+                        self.set_theme_error(message);
+                    }
                 }
             }
             SetDefaultMode(mode) => {
@@ -396,6 +482,7 @@ impl AppState {
                 },
             ),
             ReloadNotes => self.reload()?,
+            ReloadThemes => self.reload_themes(),
             DismissStatus => self.status_message = None,
         }
         Ok(())
@@ -407,6 +494,24 @@ impl AppState {
             text,
             expires_at: None,
         });
+    }
+
+    fn set_theme_error(&mut self, text: String) {
+        self.status_message = Some(StatusMessage {
+            kind: StatusKind::ThemeError,
+            text,
+            expires_at: None,
+        });
+    }
+
+    fn clear_theme_error(&mut self) {
+        if self
+            .status_message
+            .as_ref()
+            .is_some_and(|message| message.kind == StatusKind::ThemeError)
+        {
+            self.status_message = None;
+        }
     }
 
     pub fn resolve_image_with_path(&self, src: &str) -> Option<(PathBuf, rune::Image)> {
@@ -661,18 +766,20 @@ impl AppState {
     }
 
     fn refresh_palette(&mut self) {
-        self.theme_colors = themes::compute_colors(&self.theme);
-        self.kit = themes::build_kit(&self.theme_colors);
-        self.markdown_style = themes::build_markdown_style(&self.theme_colors, &self.kit);
+        let (theme_colors, kit, markdown_style) = {
+            let omarchy = self
+                .omarchy_theme
+                .as_ref()
+                .filter(|omarchy| omarchy.definition.id == self.theme.id);
+            themes::build_theme(&self.theme, omarchy)
+        };
+        self.theme_colors = theme_colors;
+        self.kit = kit;
+        self.markdown_style = markdown_style;
     }
 
     fn reload(&mut self) -> StorageResult<()> {
-        let mut errors = Vec::new();
-        (self.themes, self.theme) = discover(&self.themes_dir, &self.config.theme, &mut errors);
-        self.refresh_palette();
-        if !errors.is_empty() {
-            self.set_error(errors.join("; "));
-        }
+        self.reload_themes();
         self.rescan()?;
         if let Some(i) = self.active_tab.as_deref().and_then(|id| self.index(id)) {
             let tab = &mut self.tabs[i];
@@ -687,6 +794,26 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    fn reload_themes(&mut self) {
+        let mut errors = Vec::new();
+        let (themes, theme, omarchy_theme) = discover(
+            &self.themes_dir,
+            &self.config,
+            &self.omarchy_paths,
+            self.omarchy_theme.as_ref(),
+            &mut errors,
+        );
+        self.themes = themes;
+        self.theme = theme;
+        self.omarchy_theme = omarchy_theme;
+        self.refresh_palette();
+        if !errors.is_empty() {
+            self.set_theme_error(errors.join("; "));
+        } else {
+            self.clear_theme_error();
+        }
     }
 
     fn flush_matching(&mut self, include: impl Fn(&TabState) -> bool) -> StorageResult<bool> {
@@ -730,6 +857,16 @@ impl AppState {
         self.flush_matching(|_| true)
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    pub fn active_omarchy(&self) -> Option<&themes::OmarchyTheme> {
+        self.omarchy_theme
+            .as_ref()
+            .filter(|omarchy| omarchy.definition.id == self.theme.id)
+    }
+
+    pub fn active_omarchy_style(&self) -> Option<&themes::OmarchyStyle> {
+        self.active_omarchy().map(|omarchy| &omarchy.style)
     }
 
     pub fn active_tab_ref(&self) -> Option<&TabState> {

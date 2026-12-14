@@ -13,6 +13,7 @@ pub type Rgb = [u8; 3];
 
 pub const DEFAULT_BASE_DIR: &str = "~/Documents/Marklight";
 pub const DEFAULT_THEME_ID: &str = "catppuccin-mocha";
+pub const OMARCHY_THEME_ID: &str = "omarchy";
 pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,6 +66,9 @@ pub struct AppConfig {
     pub base_dir: PathBuf,
     #[serde(default = "default_theme_id")]
     pub theme: String,
+    /// `None` is a legacy config: follow Omarchy only when the theme is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_omarchy: Option<bool>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default)]
@@ -82,12 +86,21 @@ impl Default for AppConfig {
         Self {
             base_dir: default_base_dir(),
             theme: default_theme_id(),
+            follow_omarchy: Some(true),
             sidebar_collapsed: false,
             default_mode: ViewMode::Preview,
             open_tabs: Vec::new(),
             active_tab: None,
             archived_files: BTreeSet::new(),
         }
+    }
+}
+
+impl AppConfig {
+    /// Whether the active desktop Omarchy theme should provide the palette.
+    pub fn follows_omarchy(&self) -> bool {
+        self.follow_omarchy
+            .unwrap_or(self.theme == DEFAULT_THEME_ID)
     }
 }
 
@@ -254,6 +267,7 @@ pub enum Overlay {
 pub enum StatusKind {
     Info,
     Error,
+    ThemeError,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +312,7 @@ pub enum Command {
     ApplyBaseDirFromInput,
     PickBaseDirNative,
     ReloadNotes,
+    ReloadThemes,
     DismissStatus,
 }
 
@@ -312,6 +327,8 @@ pub struct AppState {
     pub filter: SidebarFilter,
     pub themes: Vec<ThemeDefinition>,
     pub theme: ThemeDefinition,
+    pub omarchy_theme: Option<crate::themes::OmarchyTheme>,
+    pub omarchy_paths: crate::themes::OmarchyPaths,
     pub theme_colors: ThemeColors,
     pub kit: rune_kit::Kit,
     pub markdown_style: rune_kit::MarkdownStyle,

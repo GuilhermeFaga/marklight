@@ -1,11 +1,15 @@
 mod builtins;
 mod kit;
+mod omarchy;
 mod parser;
 
 use crate::domain::{DEFAULT_THEME_ID, Rgb, ThemeColors, ThemeDefinition};
 pub use builtins::builtins;
-pub use kit::{build_kit, build_markdown_style, rgb_to_color};
+pub use kit::{build_kit, build_kit_for, build_markdown_style, rgb_to_color};
+pub(crate) use omarchy::discover_omarchy;
+pub use omarchy::{OmarchyPaths, OmarchyStyle, OmarchyTheme};
 pub use parser::parse_base16_yaml;
+use rune_kit::{Kit, MarkdownStyle};
 use std::{fs, io, path::Path};
 
 #[derive(Debug)]
@@ -124,6 +128,40 @@ fn readable(color: Rgb, primary: Rgb, backgrounds: &[f64], minimum: f64) -> Rgb 
         }
     }
     best
+}
+
+/// Build the cached palette, kit and Markdown style for a theme. When the
+/// active theme is the Omarchy adapter, its shell/Hyprland style shapes the
+/// border tokens and cached geometry.
+pub fn build_theme(
+    theme: &ThemeDefinition,
+    omarchy: Option<&OmarchyTheme>,
+) -> (ThemeColors, Kit, MarkdownStyle) {
+    let colors = compute_colors_for(theme, omarchy);
+    let style = omarchy
+        .filter(|omarchy| omarchy.definition.id == theme.id)
+        .map(|omarchy| &omarchy.style);
+    let kit = build_kit_for(&colors, style);
+    let markdown = build_markdown_style(&colors, &kit);
+    (colors, kit, markdown)
+}
+
+pub fn compute_colors_for(theme: &ThemeDefinition, omarchy: Option<&OmarchyTheme>) -> ThemeColors {
+    let mut colors = compute_colors(theme);
+    if let Some(omarchy) = omarchy.filter(|omarchy| omarchy.definition.id == theme.id) {
+        colors.border = omarchy.border;
+        colors.border_strong = omarchy.border_strong;
+        colors.hover_bg = omarchy.hover_bg;
+        colors.strike = omarchy.border_strong;
+        if contrast(
+            luminance(colors.text_primary),
+            luminance(omarchy.active_tab_bg),
+        ) >= 4.5
+        {
+            colors.active_tab_bg = omarchy.active_tab_bg;
+        }
+    }
+    colors
 }
 
 pub fn compute_colors(theme: &ThemeDefinition) -> ThemeColors {
@@ -301,6 +339,72 @@ mod tests {
                 .unwrap_err()
                 .contains("base0F")
         );
+    }
+
+    #[test]
+    fn omarchy_palette_meets_contrast_contract() {
+        let root = std::env::temp_dir().join(format!(
+            "marklight-omarchy-contrast-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let theme_dir = root.join("state/omarchy/current/theme");
+        fs::create_dir_all(&theme_dir).unwrap();
+        fs::write(
+            theme_dir.join("colors.toml"),
+            r##"
+mode = "dark"
+accent = "#333333"
+selection = "#1c1c1c"
+muted = "#111111"
+background = "#050505"
+dark_background = "#080808"
+foreground = "#444444"
+dark_foreground = "#222222"
+light_foreground = "#3a3a3a"
+bright_foreground = "#4a4a4a"
+red = "#220000"
+yellow = "#222200"
+green = "#002200"
+cyan = "#002222"
+blue = "#000022"
+magenta = "#220022"
+"##,
+        )
+        .unwrap();
+        let paths = OmarchyPaths::new(
+            root.join("config"),
+            root.join("state"),
+            root.join("omarchy"),
+        );
+        let theme = discover_omarchy(&paths).unwrap().unwrap();
+        let c = compute_colors_for(&theme.definition, Some(&theme));
+        fs::remove_dir_all(root).unwrap();
+        let check = |fg, bg, min| {
+            assert!(
+                contrast(luminance(fg), luminance(bg)) >= min,
+                "Omarchy {fg:?} against {bg:?}"
+            )
+        };
+        for fg in [
+            c.text_primary,
+            c.text_strong,
+            c.text_high,
+            c.heading,
+            c.accent,
+            c.danger,
+            c.italic_accent,
+            c.list_marker,
+            c.archived_badge,
+        ] {
+            check(fg, c.editor_bg, 4.5);
+        }
+        check(c.code_fg, c.code_bg, 4.5);
+        check(c.text_muted, c.sidebar_bg, 3.);
+        check(c.text_muted, c.editor_bg, 3.);
     }
 
     #[test]

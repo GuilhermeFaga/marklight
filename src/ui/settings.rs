@@ -1,14 +1,14 @@
 use super::*;
 
-fn field(c: &ThemeColors, edit: &rune::TextEdit) -> El {
+fn field(c: &ThemeColors, edit: &rune::TextEdit, ui: UiStyle) -> El {
     text_input(edit, TextStyle::new(14., 400.))
         .autofocus()
         .single_line()
         .return_inserts_newline(false)
         .h(34.)
         .px(9.)
-        .radius(5.)
-        .border(1., ink(c.border_strong))
+        .radius(ui.control_radius)
+        .border(ui.control_border, ink(c.border_strong))
         .fill(ink(c.editor_bg))
         .color(ink(c.text_primary))
         .caret(ink(c.accent), ink(c.selection_bg))
@@ -28,13 +28,14 @@ fn with_error(panel: El, error: &Option<String>, c: &ThemeColors) -> El {
 
 pub(super) fn overlay(s: &AppState) -> Option<El> {
     let c = &s.theme_colors;
+    let ui = UiStyle::from_state(s);
     let panel = col()
         .role("dialog")
         .modal_tx(true, action(Command::CancelOverlay))
         .padding(22.)
         .gap(12.)
-        .radius(12.)
-        .border(1., ink(c.border))
+        .radius(ui.panel_radius)
+        .border(ui.popup_border, ink(ui.panel_border_color))
         .fill(ink(c.sidebar_bg))
         .w_full()
         .shrink()
@@ -48,7 +49,7 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                 .max_w(400.)
                 .child(heading("Rename note", c))
                 .child(
-                    field(c, &m.input)
+                    field(c, &m.input, ui)
                         .key("rename-input")
                         .label("Note name")
                         .w_full()
@@ -62,12 +63,14 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                     .gap(8.)
                     .child(button(
                         c,
+                        ui,
                         "btn-rename-cancel",
                         "Cancel",
                         Command::CancelOverlay,
                     ))
                     .child(primary(
                         c,
+                        ui,
                         "btn-rename-confirm",
                         "Rename",
                         Command::CommitRename,
@@ -85,7 +88,12 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                         .center_y()
                         .child(heading("Settings", c).grow(1.))
                         .child(
-                            button(c, "btn-close-settings", "×", Command::CancelOverlay)
+                            button(c, ui, "btn-reload-themes", "Reload", Command::ReloadThemes)
+                                .label("Reload themes")
+                                .help("Reload themes and Omarchy state"),
+                        )
+                        .child(
+                            button(c, ui, "btn-close-settings", "×", Command::CancelOverlay)
                                 .label("Close settings"),
                         ),
                 )
@@ -95,7 +103,7 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                         .gap(6.)
                         .center_y()
                         .child(
-                            field(c, &m.folder_input)
+                            field(c, &m.folder_input, ui)
                                 .key("settings-folder-input")
                                 .label("Base folder")
                                 .grow(1.)
@@ -106,12 +114,14 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                         )
                         .child(button(
                             c,
+                            ui,
                             "btn-browse-folder",
                             "Browse...",
                             Command::PickBaseDirNative,
                         ))
                         .child(primary(
                             c,
+                            ui,
                             "btn-apply-folder",
                             "Apply",
                             Command::ApplyBaseDirFromInput,
@@ -134,12 +144,23 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                     .px(10.)
                     .center_y()
                     .gap(4.)
-                    .radius(6.)
-                    .border(1., ink(if active { c.accent } else { c.border }))
+                    .radius(ui.card_radius)
+                    .border(
+                        ui.control_border,
+                        ink(if active {
+                            ui.selection_color(c)
+                        } else {
+                            c.border
+                        }),
+                    )
                     .hover_fill(ink(c.hover_bg))
                     .on_press(action(Command::SelectTheme(t.id.clone())));
                 for index in [0, 5, 10, 13, 14] {
-                    card = card.child(el().size(14., 14.).radius(3.).fill(ink(t.palette[index])));
+                    card = card.child(
+                        el().size(14., 14.)
+                            .radius(ui.control_radius.min(3.0))
+                            .fill(ink(t.palette[index])),
+                    );
                 }
                 card = card.child(
                     label(&t.name, c.text_primary)
@@ -159,13 +180,19 @@ pub(super) fn overlay(s: &AppState) -> Option<El> {
                     row()
                         .center_y()
                         .child(heading("Default mode", c).grow(1.))
-                        .child(modes(c, s.config.default_mode, true, false)),
+                        .child(modes(c, ui, s.config.default_mode, true, false)),
                 )
-                .child(heading("Theme (Base16)", c))
+                .child(heading("Theme (Base16 / Omarchy)", c))
                 .child(themes)
                 .child(
                     label(
-                        "Add Base16 YAML files to ~/.config/marklight/themes/",
+                        match &s.omarchy_theme {
+                            Some(_) if s.active_omarchy().is_some() => {
+                                "Following Omarchy. Choose another theme to opt out."
+                            }
+                            Some(_) => "Omarchy detected. Select it above to follow Omarchy.",
+                            None => "Add Base16 YAML files to ~/.config/marklight/themes/",
+                        },
                         c.text_muted,
                     )
                     .wrap(),

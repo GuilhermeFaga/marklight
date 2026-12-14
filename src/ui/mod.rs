@@ -1,14 +1,18 @@
 mod editor;
+mod icons;
 mod settings;
 mod sidebar;
+mod style;
 mod tab_bar;
 
 use crate::{domain::*, themes::rgb_to_color as ink};
 use rune::{Cursor, El, Key, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
+use style::UiStyle;
 
 pub fn render_app(state: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
     let c = &state.theme_colors;
     let kit = &state.kit;
+    let ui = UiStyle::from_state(state);
     let spring = kit.motion.control;
     let collapsed = state.config.sidebar_collapsed;
     // Keep both panes mounted so Rune animates their own bounds across toggles.
@@ -57,7 +61,7 @@ pub fn render_app(state: &AppState, _cx: &mut rune::Cx<AppState>) -> El {
                 .child(editor::view(state, kit, &state.markdown_style)),
         );
     if let Some(msg) = &state.status_message {
-        root = root.child(editor::toast(c, msg));
+        root = root.child(editor::toast(c, ui, msg));
     }
     if let Some(dialog) = settings::overlay(state) {
         root = root.child(dialog);
@@ -75,41 +79,68 @@ fn label(value: impl Into<String>, color: Rgb) -> El {
         .color(ink(color))
 }
 
-fn button(c: &ThemeColors, key: impl Into<String>, title: &str, cmd: Command) -> El {
-    el().key(key.into())
+fn button_base(
+    c: &ThemeColors,
+    ui: UiStyle,
+    key: impl Into<String>,
+    label_text: impl Into<String>,
+    cmd: Command,
+) -> El {
+    let base = el()
+        .key(key.into())
         .cursor(Cursor::Pointer)
-        .label(title.to_owned())
+        .label(label_text.into())
         .h(28.0)
         .min_w(28.0)
         .px(7.0)
         .center()
-        .radius(5.0)
+        .radius(ui.control_radius)
         .hover_fill(ink(c.hover_bg))
         .press_fill(ink(c.selection_bg))
-        .on_press(action(cmd))
-        .child(label(title, c.text_primary))
+        .on_press(action(cmd));
+    if ui.button_border > 0.0 {
+        base.border(ui.button_border, ink(c.border))
+    } else {
+        base
+    }
 }
 
-fn primary(c: &ThemeColors, key: &'static str, title: &'static str, cmd: Command) -> El {
-    el().key(key)
+fn button(c: &ThemeColors, ui: UiStyle, key: impl Into<String>, title: &str, cmd: Command) -> El {
+    button_base(c, ui, key, title, cmd).child(label(title, c.text_primary))
+}
+
+fn primary(
+    c: &ThemeColors,
+    ui: UiStyle,
+    key: &'static str,
+    title: &'static str,
+    cmd: Command,
+) -> El {
+    let base = el()
+        .key(key)
         .cursor(Cursor::Pointer)
         .label(title)
         .h(32.0)
         .px(14.0)
         .center()
-        .radius(6.0)
+        .radius(ui.card_radius)
         .fill(ink(c.accent))
         .hover_brightness(1.08)
-        .on_press(action(cmd))
-        .child(label(title, c.editor_bg))
+        .on_press(action(cmd));
+    let base = if ui.button_border > 0.0 {
+        base.border(ui.button_border, ink(c.border))
+    } else {
+        base
+    };
+    base.child(label(title, c.editor_bg))
 }
 
-fn modes(c: &ThemeColors, selected: ViewMode, defaults: bool, archived: bool) -> El {
+fn modes(c: &ThemeColors, ui: UiStyle, selected: ViewMode, defaults: bool, archived: bool) -> El {
     let mut group = row()
         .padding(2.0)
-        .radius(7.0)
+        .radius(ui.group_radius)
         .fill(ink(c.sidebar_bg))
-        .border(1.0, ink(c.border));
+        .border(ui.control_border, ink(c.border));
     for mode in ViewMode::ALL {
         let key = format!(
             "{}mode-{}",
@@ -121,7 +152,7 @@ fn modes(c: &ThemeColors, selected: ViewMode, defaults: bool, archived: bool) ->
         } else {
             Command::SetMode(mode)
         };
-        let mut item = button(c, key, mode.label(), cmd).h(24.0);
+        let mut item = button(c, ui, key, mode.label(), cmd).h(24.0);
         if selected == mode {
             item = item.fill(ink(c.selection_bg));
         }

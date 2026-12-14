@@ -1,12 +1,21 @@
-use crate::domain::{Rgb, ThemeColors};
-use rune_kit::{Kit, MarkdownStyle};
+use crate::{
+    domain::{Rgb, ThemeColors},
+    markdown::TASK_CHECKBOX_SIZE,
+    themes::OmarchyStyle,
+};
+use rune_kit::{CheckboxColors, Kit, MarkdownStyle, Radius};
 
 pub fn rgb_to_color([r, g, b]: Rgb) -> rune::Color {
     rune::Color::srgb(u32::from_be_bytes([0, r, g, b]))
 }
 
 pub fn build_kit(colors: &ThemeColors) -> Kit {
+    build_kit_for(colors, None)
+}
+
+pub fn build_kit_for(colors: &ThemeColors, style: Option<&OmarchyStyle>) -> Kit {
     let mut kit = Kit::neutral(colors.is_dark);
+    let base_radius = kit.radius;
     let c = &mut kit.c;
     c.page = rgb_to_color(colors.editor_bg);
     c.bg_base = c.page;
@@ -48,6 +57,30 @@ pub fn build_kit(colors: &ThemeColors) -> Kit {
     c.danger.icon = c.danger.fg;
     c.danger.border = c.danger.fg.alpha(0.5);
     c.danger.bg = c.danger.fg.alpha(0.12);
+    if let Some(style) = style {
+        kit.radius = if style.rounding <= 0.0 {
+            Radius::square()
+        } else {
+            let scale = (style.rounding / 6.0).clamp(0.0, 2.0);
+            Radius {
+                xs: base_radius.xs * scale,
+                sm: base_radius.sm * scale,
+                md: base_radius.md * scale,
+                lg: base_radius.lg * scale,
+                xl: base_radius.xl * scale,
+            }
+        };
+    }
+    let mut checkbox = CheckboxColors::kit(&kit);
+    checkbox.size = TASK_CHECKBOX_SIZE;
+    checkbox.radius = kit.radius.sm;
+    checkbox.border_width = style.map_or(1.0, |style| style.border_width.clamp(1.0, 3.0));
+    checkbox.fill = rgb_to_color(colors.accent);
+    checkbox.border = rgb_to_color(colors.accent);
+    checkbox.mark = rgb_to_color(colors.editor_bg);
+    checkbox.unchecked_fill = Some(rune::Color::TRANSPARENT);
+    checkbox.unchecked_border = Some(rgb_to_color(colors.text_muted));
+    kit.metrics.checkbox = Some(checkbox);
     kit
 }
 
@@ -65,4 +98,14 @@ pub fn build_markdown_style(colors: &ThemeColors, kit: &Kit) -> MarkdownStyle {
         .strong_color(rgb_to_color(colors.text_strong))
         .link(rgb_to_color(colors.accent))
         .link_hover(rgb_to_color(colors.text_high))
+        .task_checkbox(
+            TASK_CHECKBOX_SIZE,
+            kit.radius.sm,
+            4.0,
+            None,
+            rgb_to_color(colors.accent),
+            rgb_to_color(colors.editor_bg),
+            rune::Color::TRANSPARENT,
+            rgb_to_color(colors.text_muted),
+        )
 }

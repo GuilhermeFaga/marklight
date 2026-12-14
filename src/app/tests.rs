@@ -23,8 +23,49 @@ impl Fixture {
         storage::save_config(&path.join("config.toml"), &config).unwrap();
         Self(path)
     }
+    fn omarchy_paths(&self) -> crate::themes::OmarchyPaths {
+        crate::themes::OmarchyPaths::new(
+            self.0.join("xdg-config"),
+            self.0.join("xdg-state"),
+            self.0.join("omarchy-install"),
+        )
+    }
+    fn write_omarchy_colors(&self, colors: &str) -> crate::themes::OmarchyPaths {
+        let paths = self.omarchy_paths();
+        let theme = paths.current_theme_dir();
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(theme.join("colors.toml"), colors).unwrap();
+        fs::write(
+            paths.state_home.join("omarchy/current/theme.name"),
+            "tea-house\n",
+        )
+        .unwrap();
+        paths
+    }
+    fn write_classic_omarchy_colors(&self, colors: &str) -> crate::themes::OmarchyPaths {
+        let paths = self.omarchy_paths();
+        let current = paths.config_home.join("omarchy/current");
+        let theme = paths.classic_theme_dir();
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(theme.join("colors.toml"), colors).unwrap();
+        fs::write(current.join("theme.name"), "tea-house\n").unwrap();
+        paths
+    }
+    fn write_dropin_theme(&self, id: &str, name: &str, background: &str) {
+        let dir = self.0.join("themes");
+        fs::create_dir_all(&dir).unwrap();
+        let mut yaml = format!("scheme: {name}\nauthor: Test\nbase00: '{background}'\n");
+        for i in 1..16 {
+            yaml.push_str(&format!("base0{i:X}: 'eeeeee'\n"));
+        }
+        fs::write(dir.join(format!("{id}.yaml")), yaml).unwrap();
+    }
     fn load(&self) -> AppState {
-        init_with_paths(self.0.join("config.toml"), self.0.join("themes"))
+        init_with_paths_and_omarchy(
+            self.0.join("config.toml"),
+            self.0.join("themes"),
+            self.omarchy_paths(),
+        )
     }
 }
 impl Drop for Fixture {
@@ -44,6 +85,29 @@ fn edit(s: &mut AppState, text: &str) {
 // One black pixel, grayscale PNG.
 const PNG: &[u8; 67] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
     \0\0\0\nIDATx\x9cc`\0\0\0\x02\0\x01H\xaf\xa4q\0\0\0\0IEND\xaeB`\x82";
+
+const OMARCHY_COLORS: &str = r##"
+mode = "dark"
+accent = "#aabbcc"
+selection = "#223344"
+muted = "#667788"
+background = "#101418"
+dark_background = "#0c0f12"
+darker_background = "#080a0c"
+lighter_background = "#181d22"
+foreground = "#eef2f5"
+dark_foreground = "#778899"
+light_foreground = "#dde3e8"
+bright_foreground = "#ffffff"
+red = "#ff0000"
+yellow = "#ffff00"
+green = "#00ff00"
+cyan = "#00ffff"
+blue = "#aabbcc"
+magenta = "#ff00ff"
+orange = "#ff8800"
+brown = "#884400"
+"##;
 
 #[test]
 fn pasted_image_replaces_selection_and_resolves_from_the_workspace() {
@@ -328,6 +392,306 @@ fn rename_keeps_modal_on_collision_then_migrates_archived_session() {
 }
 
 #[test]
+fn omarchy_default_follows_and_explicit_theme_opts_out_until_selected_back() {
+    let f = Fixture::new();
+    let paths = f.write_omarchy_colors(OMARCHY_COLORS);
+    fs::create_dir_all(paths.config_home.join("hypr")).unwrap();
+    fs::write(
+        paths.config_home.join("hypr/looknfeel.lua"),
+        "hl.config({ decoration = { rounding = 6 } })\n",
+    )
+    .unwrap();
+
+    let mut s = f.load();
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme_colors.editor_bg, [0x10, 0x14, 0x18]);
+    assert_eq!(s.theme_colors.accent, [0xaa, 0xbb, 0xcc]);
+    assert_eq!(s.kit.radius.sm, 4.0);
+    assert_eq!(s.active_omarchy_style().unwrap().rounding, 6.0);
+    assert!(s.config.follows_omarchy());
+
+    send(&mut s, SelectTheme("nord".into()));
+    assert_eq!(s.theme.id, "nord");
+    assert_eq!(s.theme_colors.editor_bg, [0x2e, 0x34, 0x40]);
+    assert_eq!(s.config.follow_omarchy, Some(false));
+    assert_eq!(f.load().theme.id, "nord");
+
+    send(&mut s, SelectTheme(OMARCHY_THEME_ID.into()));
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme_colors.editor_bg, [0x10, 0x14, 0x18]);
+    assert_eq!(s.theme_colors.accent, [0xaa, 0xbb, 0xcc]);
+    assert_eq!(s.config.follow_omarchy, Some(true));
+    assert_eq!(f.load().theme.id, OMARCHY_THEME_ID);
+}
+
+#[test]
+fn legacy_configs_follow_omarchy_only_for_default_theme() {
+    let f = Fixture::new();
+    f.write_omarchy_colors(OMARCHY_COLORS);
+    let config_path = f.0.join("config.toml");
+    let base = f.0.join("notes");
+    let base_toml = format!("{:?}", base.to_string_lossy().as_ref());
+    fs::write(&config_path, format!("base_dir = {base_toml}\n")).unwrap();
+    let mut s = f.load();
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.config.follow_omarchy, None);
+    assert!(s.status_message.is_none());
+
+    fs::write(
+        &config_path,
+        format!("base_dir = {base_toml}\ntheme = \"nord\"\n"),
+    )
+    .unwrap();
+    s = f.load();
+    assert_eq!(s.theme.id, "nord");
+    assert_eq!(s.config.follow_omarchy, None);
+    assert!(s.status_message.is_none());
+}
+
+#[test]
+fn missing_or_invalid_omarchy_preserves_base16_fallback() {
+    let f = Fixture::new();
+    let s = f.load();
+    assert_eq!(s.theme.id, DEFAULT_THEME_ID);
+    assert!(s.status_message.is_none());
+
+    let paths = f.omarchy_paths();
+    let theme_dir = paths.current_theme_dir();
+    fs::create_dir_all(&theme_dir).unwrap();
+    fs::write(
+        theme_dir.join("colors.toml"),
+        "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n",
+    )
+    .unwrap();
+    let mut s = f.load();
+    assert_eq!(s.theme.id, DEFAULT_THEME_ID);
+    assert_eq!(s.theme_colors.editor_bg, [0x1e, 0x1e, 0x2e]);
+    assert_eq!(
+        s.status_message.as_ref().unwrap().kind,
+        StatusKind::ThemeError
+    );
+    assert!(
+        s.status_message
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("missing accent")
+    );
+
+    fs::write(theme_dir.join("colors.toml"), OMARCHY_COLORS).unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert!(s.status_message.is_none());
+
+    let mut config = storage::load_config(&s.config_path).unwrap();
+    config.theme = "nord".into();
+    config.follow_omarchy = Some(false);
+    storage::save_config(&s.config_path, &config).unwrap();
+    let s = f.load();
+    assert_eq!(s.theme.id, "nord");
+    assert!(s.status_message.is_none());
+}
+
+#[test]
+fn settings_offers_omarchy_switch_away_and_back_and_reloads() {
+    let f = Fixture::new();
+    let paths = f.write_omarchy_colors(OMARCHY_COLORS);
+    let looknfeel = paths.config_home.join("hypr/looknfeel.lua");
+    fs::create_dir_all(looknfeel.parent().unwrap()).unwrap();
+    fs::write(&looknfeel, "hl.config({ decoration = { rounding = 6 } })\n").unwrap();
+    let state = f.load();
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::ui::render_app,
+        (1000., 800.),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.click("btn-settings");
+    assert!(rt.find("theme-omarchy").is_some());
+    rt.try_click("theme-catppuccin-latte")
+        .expect("top theme card clickable");
+    assert_eq!(rt.state.theme.id, "catppuccin-latte");
+    assert_eq!(rt.state.config.follow_omarchy, Some(false));
+    assert_eq!(
+        storage::load_config(&rt.state.config_path)
+            .unwrap()
+            .follow_omarchy,
+        Some(false)
+    );
+
+    let (x, y) = rt.find("theme-list").unwrap();
+    for _ in 0..8 {
+        rt.wheel(x, y, -80.);
+        rt.frame(0.02);
+    }
+    rt.try_click("theme-omarchy")
+        .expect("omarchy theme card clickable");
+    assert_eq!(rt.state.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(rt.state.config.follow_omarchy, Some(true));
+    assert_eq!(rt.state.kit.radius.sm, 4.0);
+
+    fs::write(&looknfeel, "hl.config({ decoration = { rounding = 0 } })\n").unwrap();
+    fs::write(
+        paths.current_theme_dir().join("colors.toml"),
+        OMARCHY_COLORS.replace("#101418", "#202830"),
+    )
+    .unwrap();
+    rt.try_click("btn-reload-themes")
+        .expect("reload themes clickable");
+    assert_eq!(rt.state.theme_colors.editor_bg, [0x20, 0x28, 0x30]);
+    assert_eq!(rt.state.kit.radius.sm, 0.0);
+    assert!(rt.state.status_message.is_none());
+}
+
+#[test]
+fn classic_omarchy_config_layout_follows_theme_and_conf_geometry() {
+    let f = Fixture::new();
+    let paths = f.write_classic_omarchy_colors(OMARCHY_COLORS);
+    let looknfeel = paths.config_home.join("hypr/looknfeel.conf");
+    fs::create_dir_all(looknfeel.parent().unwrap()).unwrap();
+    fs::write(
+        &looknfeel,
+        "general {\n  border_size = 5\n  col.active_border = rgb(112233)\n}\ndecoration {\n  rounding = 6\n}\n",
+    )
+    .unwrap();
+
+    let mut s = f.load();
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme_colors.editor_bg, [0x10, 0x14, 0x18]);
+    assert_eq!(s.theme_colors.accent, [0xaa, 0xbb, 0xcc]);
+    let style = s.active_omarchy_style().unwrap();
+    assert_eq!(style.rounding, 6.0);
+    assert_eq!(style.window_border_width, 5.0);
+    assert_eq!(style.border_width, 1.0);
+    assert_eq!(style.popup_border_width, 2.0);
+    assert_eq!(style.active_border, Some([0x11, 0x22, 0x33]));
+    assert_eq!(s.kit.radius.sm, 4.0);
+    assert!(s.active_omarchy().is_some());
+
+    fs::write(&looknfeel, "decoration {\n  rounding = 0\n}\n").unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.kit.radius.sm, 0.0);
+    assert_eq!(s.active_omarchy_style().unwrap().window_border_width, 2.0);
+    assert_eq!(
+        s.active_omarchy_style().unwrap().active_border,
+        Some([0xaa, 0xbb, 0xcc])
+    );
+    assert!(s.status_message.is_none());
+}
+
+#[test]
+fn invalid_omarchy_reload_keeps_previous_valid_theme_and_explicit_preference() {
+    let f = Fixture::new();
+    let paths = f.write_omarchy_colors(OMARCHY_COLORS);
+    let looknfeel = paths.config_home.join("hypr/looknfeel.lua");
+    fs::create_dir_all(looknfeel.parent().unwrap()).unwrap();
+    fs::write(&looknfeel, "hl.config({ decoration = { rounding = 6 } })\n").unwrap();
+    let mut s = f.load();
+    let colors = s.theme_colors;
+    let kit = s.kit.radius;
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+
+    fs::write(
+        paths.current_theme_dir().join("colors.toml"),
+        "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n",
+    )
+    .unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme_colors, colors);
+    assert_eq!(s.kit.radius, kit);
+    assert_eq!(s.active_omarchy_style().unwrap().rounding, 6.0);
+    let status = s.status_message.as_ref().unwrap();
+    assert_eq!(status.kind, StatusKind::ThemeError);
+    assert!(status.text.contains("missing accent"));
+
+    fs::write(
+        paths.current_theme_dir().join("colors.toml"),
+        OMARCHY_COLORS.replace("#101418", "#202830"),
+    )
+    .unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme_colors.editor_bg, [0x20, 0x28, 0x30]);
+    assert!(s.status_message.is_none());
+
+    fs::write(
+        paths.current_theme_dir().join("colors.toml"),
+        "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n",
+    )
+    .unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(
+        s.status_message.as_ref().unwrap().kind,
+        StatusKind::ThemeError
+    );
+
+    send(&mut s, SelectTheme("nord".into()));
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.theme.id, "nord");
+    assert_eq!(s.theme_colors.editor_bg, [0x2e, 0x34, 0x40]);
+    assert_eq!(s.config.follow_omarchy, Some(false));
+    assert_eq!(s.config.theme, "nord");
+    assert!(s.status_message.is_none());
+}
+
+#[test]
+fn theme_reload_preserves_unrelated_errors_and_note_content() {
+    let f = Fixture::new();
+    let paths = f.write_omarchy_colors(OMARCHY_COLORS);
+    let mut s = f.load();
+    send(&mut s, NewNote);
+    let id = s.active_tab.clone().unwrap();
+    let note_path = s.resolved_base_dir.join(&id);
+    send(&mut s, PasteFiles(vec![f.0.join("missing")]));
+    let status = s.status_message.clone().unwrap();
+    assert_eq!(status.kind, StatusKind::Error);
+    assert!(!s.active_tab_ref().unwrap().is_dirty());
+
+    fs::write(&note_path, "changed on disk").unwrap();
+    fs::write(
+        paths.current_theme_dir().join("colors.toml"),
+        OMARCHY_COLORS.replace("#101418", "#202830"),
+    )
+    .unwrap();
+    send(&mut s, ReloadThemes);
+    assert_eq!(s.theme_colors.editor_bg, [0x20, 0x28, 0x30]);
+    assert_eq!(s.status_message.as_ref(), Some(&status));
+    assert_eq!(s.active_tab_ref().unwrap().edit.text, "");
+
+    send(&mut s, ReloadNotes);
+    assert_eq!(s.active_tab_ref().unwrap().edit.text, "changed on disk");
+}
+
+#[test]
+fn omarchy_dropin_collision_wins_over_adapter() {
+    let f = Fixture::new();
+    f.write_omarchy_colors(OMARCHY_COLORS);
+    f.write_dropin_theme("omarchy", "Drop In", "123456");
+
+    let mut s = f.load();
+    assert_eq!(s.theme.id, DEFAULT_THEME_ID);
+    assert!(s.omarchy_theme.is_none());
+    assert!(s.active_omarchy().is_none());
+    let dropin = s
+        .themes
+        .iter()
+        .find(|theme| theme.id == OMARCHY_THEME_ID)
+        .unwrap();
+    assert_eq!(dropin.name, "Drop In");
+
+    send(&mut s, SelectTheme(OMARCHY_THEME_ID.into()));
+    assert_eq!(s.theme.id, OMARCHY_THEME_ID);
+    assert_eq!(s.theme.name, "Drop In");
+    assert_eq!(s.theme_colors.editor_bg, [0x12, 0x34, 0x56]);
+    assert_eq!(s.config.follow_omarchy, Some(false));
+    assert_eq!(s.config.theme, OMARCHY_THEME_ID);
+    assert!(s.active_omarchy().is_none());
+    assert_eq!(f.load().theme.name, "Drop In");
+}
+
+#[test]
 fn theme_selection_persists_and_missing_selection_preserves_colors() {
     let f = Fixture::new();
     let mut s = f.load();
@@ -344,7 +708,7 @@ fn theme_selection_persists_and_missing_selection_preserves_colors() {
     send(&mut s, SelectTheme("not-a-theme".into()));
     assert_eq!(s.theme.id, id);
     assert_eq!(s.theme_colors, f.load().theme_colors);
-    assert_eq!(s.status_message.unwrap().kind, StatusKind::Error);
+    assert_eq!(s.status_message.unwrap().kind, StatusKind::ThemeError);
 }
 
 #[test]

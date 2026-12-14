@@ -61,7 +61,12 @@ fn launch_sized(size: (f32, f32)) -> (Sandbox, Rt) {
     )
     .unwrap();
     assert_eq!(storage::load_config(&config).unwrap().base_dir, base);
-    let state = app::init_with_paths(config, themes);
+    let omarchy = marklight::themes::OmarchyPaths::new(
+        root.join("config"),
+        root.join("state"),
+        root.join("install"),
+    );
+    let state = app::init_with_paths_and_omarchy(config, themes, omarchy);
     let mut rt = Runtime::new(state, ui::render_app, size, Env::new(true, 1.));
     rt.on_key = Some(ui::handle_key);
     rt.poll = Some(app::poll);

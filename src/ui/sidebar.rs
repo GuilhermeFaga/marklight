@@ -1,7 +1,9 @@
+use super::icons::{Icon, icon_button};
 use super::*;
 
 pub(super) fn view(s: &AppState) -> El {
     let c = &s.theme_colors;
+    let ui = UiStyle::from_state(s);
     let header = row()
         .h(44.0)
         .px(12.0)
@@ -13,9 +15,15 @@ pub(super) fn view(s: &AppState) -> El {
                 .grow(1.0),
         )
         .child(
-            button(c, "btn-new-note", "+", Command::NewNote)
-                .label("New note")
-                .help("New note (Ctrl+N)"),
+            icon_button(
+                c,
+                ui,
+                "btn-new-note",
+                Icon::Plus,
+                "New note",
+                Command::NewNote,
+            )
+            .help("New note (Ctrl+N)"),
         );
     let archived = s.notes.iter().filter(|n| n.archived).count();
     let mut filters = row().px(8.0).gap(4.0);
@@ -35,6 +43,7 @@ pub(super) fn view(s: &AppState) -> El {
     ] {
         let mut item = button(
             c,
+            ui,
             key,
             &format!("{title} ({count})"),
             Command::SetSidebarFilter(filter),
@@ -74,12 +83,13 @@ pub(super) fn view(s: &AppState) -> El {
             .h(34.0)
             .pl(10.0)
             .pr(3.0)
-            .radius(5.0)
+            .radius(ui.control_radius)
             .hover_fill(ink(c.hover_bg));
         if s.active_tab.as_ref() == Some(id) {
-            item = item
-                .fill(ink(c.hover_bg))
-                .border_sides([0., 0., 0., 2.], ink(c.accent));
+            item = item.fill(ink(c.hover_bg)).border_sides(
+                [0., 0., 0., ui.selection_border],
+                ink(ui.selection_color(c)),
+            );
         }
         let mut open = row()
             .key(format!("note-{id}"))
@@ -105,6 +115,7 @@ pub(super) fn view(s: &AppState) -> El {
         if note.archived {
             item = item.child(button(
                 c,
+                ui,
                 format!("note-restore-{id}"),
                 "Restore",
                 Command::RestoreNote(id.clone()),
@@ -112,23 +123,25 @@ pub(super) fn view(s: &AppState) -> El {
         } else {
             item = item
                 .child(
-                    button(
+                    icon_button(
                         c,
+                        ui,
                         format!("note-rename-{id}"),
-                        "✎",
+                        Icon::Pencil,
+                        "Rename",
                         Command::StartRename(id.clone()),
                     )
-                    .label("Rename")
                     .help("Rename"),
                 )
                 .child(
-                    button(
+                    icon_button(
                         c,
+                        ui,
                         format!("note-archive-{id}"),
-                        "↓",
+                        Icon::Archive,
+                        "Archive",
                         Command::ArchiveNote(id.clone()),
                     )
-                    .label("Archive")
                     .help("Archive"),
                 );
         }
@@ -141,11 +154,15 @@ pub(super) fn view(s: &AppState) -> El {
         .center_y()
         .px(14.0)
         .gap(8.0)
-        .border_sides([1., 0., 0., 0.], ink(c.border))
+        .border_sides([ui.control_border, 0., 0., 0.], ink(c.border))
         .hover_fill(ink(c.hover_bg))
         .on_press(action(Command::OpenSettings))
         .child(label("Settings", c.text_primary).grow(1.0))
-        .child(el().size(8., 8.).radius(4.).fill(ink(c.accent)))
+        .child(
+            el().size(8., 8.)
+                .radius(ui.control_radius.min(4.0))
+                .fill(ink(c.accent)),
+        )
         .child(
             label(&s.theme.name, c.text_muted)
                 .single_line()
@@ -157,7 +174,7 @@ pub(super) fn view(s: &AppState) -> El {
         .w(240.0)
         .h_full()
         .fill(ink(c.sidebar_bg))
-        .border_sides([0., 1., 0., 0.], ink(c.border))
+        .border_sides([0., ui.control_border, 0., 0.], ink(c.border))
         .child(header)
         .child(filters)
         .child(list)

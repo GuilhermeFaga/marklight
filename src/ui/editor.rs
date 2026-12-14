@@ -73,8 +73,8 @@ fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiSty
                         })
                         .size(w * scale, h * scale)
                         .pixels(img.pixels())
-                        .radius(6.)
-                        .border(1., ink(c.border)),
+                        .radius(ui.card_radius)
+                        .border(ui.control_border, ink(c.border)),
                 )
         }
         Some(img) if img.error().is_none() => row()
@@ -82,7 +82,7 @@ fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiSty
             .h(36.)
             .px(10.)
             .center()
-            .radius(6.)
+            .radius(ui.card_radius)
             .fill(ink(c.sidebar_bg))
             .child(label("Loading image...", c.text_muted)),
         Some(_) => {
@@ -91,7 +91,7 @@ fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiSty
                 .key(format!("inline-img-missing-{idx}"))
                 .px(10.)
                 .py(5.)
-                .radius(12.)
+                .radius(ui.panel_radius)
                 .fill(ink(c.sidebar_bg))
                 .child(
                     label(
@@ -112,7 +112,7 @@ fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiSty
                 .key(format!("inline-img-missing-{idx}"))
                 .px(10.)
                 .py(5.)
-                .radius(12.)
+                .radius(ui.panel_radius)
                 .fill(ink(c.sidebar_bg))
                 .child(label(message, c.text_muted).wrap())
         }
@@ -121,6 +121,7 @@ fn inline_image(s: &AppState, idx: usize, embed: markdown::ImageEmbed, ui: UiSty
 
 pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
     let c = &s.theme_colors;
+    let ui = UiStyle::from_state(s);
     let mut canvas = col().w_full().grow(1.).shrink().min_h(0.);
     let Some(tab) = s.active_tab_ref() else {
         s.clear_retained_images();
@@ -128,7 +129,13 @@ pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
             .center()
             .gap(12.)
             .child(label("No note open", c.text_strong).font(TextStyle::new(21., 600.)))
-            .child(primary(c, "btn-empty-new", "New note", Command::NewNote))
+            .child(primary(
+                c,
+                ui,
+                "btn-empty-new",
+                "New note",
+                Command::NewNote,
+            ))
             .child(label("Ctrl+N  New note     Ctrl+,  Settings", c.text_muted));
     };
     if tab.archived {
@@ -141,6 +148,7 @@ pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
                 .child(label("Archived (settled) — Read-only", c.archived_badge))
                 .child(button(
                     c,
+                    ui,
                     "btn-restore-banner",
                     "Restore",
                     Command::RestoreNote(tab.id.clone()),
@@ -247,7 +255,7 @@ pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
                     .replace_ranges(live.replacements)
                     .line_fills(live.line_fills);
                 for (idx, embed) in live.images.into_iter().enumerate() {
-                    input = input.line_widget_auto(embed.line_end, inline_image(s, idx, embed));
+                    input = input.line_widget_auto(embed.line_end, inline_image(s, idx, embed, ui));
                 }
                 input.on_input_press(|s: &mut AppState, press: &rune::InputPress, tx: &mut Tx| {
                     let Some(tab) = s.active_tab_ref() else {
@@ -325,8 +333,8 @@ pub(super) fn view(s: &AppState, kit: &Kit, style: &MarkdownStyle) -> El {
     )
 }
 
-pub(super) fn toast(c: &ThemeColors, msg: &StatusMessage) -> El {
-    let accent = if msg.kind == StatusKind::Error {
+pub(super) fn toast(c: &ThemeColors, ui: UiStyle, msg: &StatusMessage) -> El {
+    let accent = if msg.kind != StatusKind::Info {
         c.danger
     } else {
         c.accent
@@ -343,9 +351,9 @@ pub(super) fn toast(c: &ThemeColors, msg: &StatusMessage) -> El {
                     .cursor(Cursor::Pointer)
                     .max_w(420.)
                     .padding(12.)
-                    .radius(7.)
+                    .radius(ui.group_radius)
                     .fill(ink(c.sidebar_bg))
-                    .border(1., ink(accent))
+                    .border(ui.control_border, ink(accent))
                     .on_press(action(Command::DismissStatus))
                     .child(label(&msg.text, c.text_primary).wrap()),
             ),
