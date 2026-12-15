@@ -1,7 +1,9 @@
 use super::{StorageError, StorageResult, atomic_write, existing_metadata};
 use crate::domain::AppConfig;
 use std::{
-    env, fs, io,
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -20,9 +22,19 @@ pub fn default_themes_dir() -> PathBuf {
     config_dir().join("themes")
 }
 
-pub fn expand_tilde(path: &Path) -> PathBuf {
+fn home_dir() -> Option<OsString> {
+    home_dir_from(|name| env::var_os(name))
+}
+
+pub(super) fn home_dir_from(lookup: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
+}
+
+pub(super) fn expand_tilde_in(path: &Path, home: Option<&OsStr>) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~")
-        && let Some(home) = env::var_os("HOME")
+        && let Some(home) = home
     {
         let mut result = PathBuf::from(home);
         if !rest.as_os_str().is_empty() {
@@ -31,6 +43,10 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         return result;
     }
     path.to_owned()
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    expand_tilde_in(path, home_dir().as_deref())
 }
 
 pub fn load_config(path: &Path) -> StorageResult<AppConfig> {

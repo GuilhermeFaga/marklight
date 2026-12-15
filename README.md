@@ -38,6 +38,25 @@ cargo run
 
 Output: `dist/Marklight-0.3.0-x86_64.AppImage`.
 
+## Build Windows x64
+
+Windows builds run in GitHub Actions on `windows-latest` (`.github/workflows/windows-release.yml`). Pull requests and manual dispatches build, Authenticode-sign, and verify `marklight.exe`, then upload the `marklight-windows-x64` artifact (executable, `.sha256` checksum, and public certificate). Fork pull requests build unsigned because repository secrets are not exposed to them. Pushing a `v*` tag publishes `Marklight-<version>-x86_64.exe`, its `.sha256` checksum, and `marklight-codesign.cer` to that GitHub release.
+
+The executable uses the static MSVC runtime, so it has no separate Visual C++ redistributable requirement and still loads Windows system DLLs dynamically through Rune. On Windows, `~` expands from `%USERPROFILE%` when `HOME` is unset, so configuration lives in `%USERPROFILE%\.config\marklight\` and the default notes folder is `%USERPROFILE%\Documents\Marklight`.
+
+### Code signing and trusting the Windows build
+
+The workflow signs the executable with Authenticode (`signtool`, SHA-256, DigiCert timestamp) using the PFX stored in the `WINDOWS_SIGNING_PFX_BASE64` and `WINDOWS_SIGNING_PFX_PASSWORD` repository secrets. For now this is a self-signed RSA 3072 code-signing certificate (`CN=Marklight`), whose public certificate is committed at [`packaging/windows/marklight-codesign.cer`](packaging/windows/marklight-codesign.cer).
+
+Because the certificate is self-signed, Windows SmartScreen shows **Unknown publisher** even though the signature verifies. To trust the current self-signed builds on your machine, import the public certificate into your user's Trusted Root store and check the signature:
+
+```powershell
+Import-Certificate -FilePath .\marklight-codesign.cer -CertStoreLocation Cert:\CurrentUser\Root
+Get-AuthenticodeSignature (Get-ChildItem .\Marklight-*-x86_64.exe | Select-Object -First 1).FullName
+```
+
+Only trust the certificate if you downloaded it from this repository or its releases and the executable's SHA-256 matches the `.sha256` release asset. Once the two repository secrets are replaced with a PFX from a CA-issued code-signing certificate, the same workflow publishes a publicly trusted signature; also replace `packaging/windows/marklight-codesign.cer` with the matching public certificate so CI verifies the new signer.
+
 ## Shortcuts
 
 - `Ctrl+N` new note, `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle tabs, `Ctrl+1..9` jump to tab.

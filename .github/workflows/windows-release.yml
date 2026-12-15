@@ -1,0 +1,126 @@
+name: Windows Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/windows-release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "packaging/windows/**"
+      - "scripts/build-windows.ps1"
+      - "src/**"
+
+concurrency:
+  group: windows-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows-x64:
+    name: Build, sign, and verify Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release
+
+      - name: Build release executable
+        shell: pwsh
+        env:
+          # Static MSVC CRT keeps marklight.exe standalone; Rune still
+          # resolves Windows system DLLs dynamically at runtime.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: ./scripts/build-windows.ps1 -Action Build
+
+      - name: Stage executable and locate signtool
+        id: stage
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -Action Stage
+
+      - name: Sign executable
+        id: sign
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: >-
+            ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: >-
+            ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: ./scripts/build-windows.ps1 -Action Sign
+
+      - name: Verify Authenticode signature
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -Action Verify
+
+      - name: Package executable, checksum, and certificate
+        id: package
+        shell: pwsh
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
+        run: ./scripts/build-windows.ps1 -Action Package
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marklight-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish signed Windows release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: marklight-windows-x64
+          path: dist
+
+      - name: Verify checksum and upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if compgen -G "dist/*unsigned*" >/dev/null; then
+            echo "Refusing to publish an unsigned Windows build" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum -c ./*.exe.sha256)
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" \
+              --title "Marklight $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" -R "$REPO" --clobber \
+            dist/Marklight-*-x86_64.exe \
+            dist/Marklight-*-x86_64.exe.sha256 \
+            dist/marklight-codesign.cer

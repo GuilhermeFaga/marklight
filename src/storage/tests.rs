@@ -159,13 +159,68 @@ fn config_defaults_roundtrip_and_parse_errors() {
 }
 
 #[test]
+fn home_lookup_prefers_home_and_falls_back_to_userprofile() {
+    use super::config::home_dir_from;
+    use std::ffi::OsString;
+
+    let lookup = |home: Option<&'static str>, profile: Option<&'static str>| {
+        move |name: &str| match name {
+            "HOME" => home.map(OsString::from),
+            "USERPROFILE" => profile.map(OsString::from),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        home_dir_from(lookup(Some("/home/alice"), Some(r"C:\Users\alice"))),
+        Some(OsString::from("/home/alice"))
+    );
+    assert_eq!(
+        home_dir_from(lookup(None, Some(r"C:\Users\alice"))),
+        Some(OsString::from(r"C:\Users\alice"))
+    );
+    assert_eq!(
+        home_dir_from(lookup(Some(""), Some(r"C:\Users\alice"))),
+        Some(OsString::from(r"C:\Users\alice"))
+    );
+    assert_eq!(home_dir_from(lookup(None, None)), None);
+}
+
+#[test]
 fn tilde_only_expands_a_home_component() {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "~".into());
-    assert_eq!(expand_tilde(Path::new("~")), home);
-    assert_eq!(expand_tilde(Path::new("~/Notes")), home.join("Notes"));
+    use super::config::expand_tilde_in;
+    use std::ffi::OsString;
+
+    let home = OsString::from(if cfg!(windows) {
+        r"C:\Users\alice"
+    } else {
+        "/home/alice"
+    });
+    assert_eq!(
+        expand_tilde_in(Path::new("~"), Some(home.as_os_str())),
+        PathBuf::from(&home)
+    );
+    assert_eq!(
+        expand_tilde_in(Path::new("~/Notes"), Some(home.as_os_str())),
+        PathBuf::from(&home).join("Notes")
+    );
+    assert_eq!(
+        expand_tilde_in(Path::new("~other"), Some(home.as_os_str())),
+        Path::new("~other")
+    );
+    assert_eq!(expand_tilde_in(Path::new("~"), None), Path::new("~"));
     assert_eq!(expand_tilde(Path::new("~other")), Path::new("~other"));
+
+    let effective_home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|name| env::var_os(name).filter(|value| !value.is_empty()));
+    if let Some(home) = effective_home {
+        assert_eq!(
+            expand_tilde(Path::new("~/Notes")),
+            PathBuf::from(home).join("Notes")
+        );
+    } else {
+        assert_eq!(expand_tilde(Path::new("~")), Path::new("~"));
+    }
 }
 
 #[test]
