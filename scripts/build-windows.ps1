@@ -214,9 +214,12 @@ switch ($Action) {
         $resolvedCert = (Resolve-Path $certPath).Path
         $publicCert = [X509Certificate2]::new($resolvedCert)
         $expected = $publicCert.Thumbprint.ToUpperInvariant()
+        # Headless windows-latest blocks on the CurrentUser\Root confirmation
+        # prompt, so trust the committed public cert in the machine root store
+        # (the runner is elevated) before verifying the Authenticode chain.
         $importArgs = @{
             FilePath = $certPath
-            CertStoreLocation = "Cert:\CurrentUser\Root"
+            CertStoreLocation = "Cert:\LocalMachine\Root"
         }
         $null = Import-Certificate @importArgs
 
@@ -283,8 +286,8 @@ switch ($Action) {
         $fileHash = Get-FileHash -Path $assetPath -Algorithm SHA256
         $hash = $fileHash.Hash.ToLowerInvariant()
         $checksumPath = Join-Path "dist" "$assetName.sha256"
-        $checksumLine = "$hash  $assetName"
-        Set-Content -Path $checksumPath -Value $checksumLine -Encoding ascii
+        $checksumLine = "$hash  $assetName`n"
+        [System.IO.File]::WriteAllText($checksumPath, $checksumLine)
         $certSource = "packaging/windows/marklight-codesign.cer"
         Copy-Item $certSource "dist/marklight-codesign.cer" -Force
         $intermediates = @(
