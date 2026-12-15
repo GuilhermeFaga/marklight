@@ -167,7 +167,8 @@ switch ($Action) {
             [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
             $timestamps = @(
                 "http://timestamp.digicert.com",
-                "https://timestamp.digicert.com"
+                "https://timestamp.digicert.com",
+                "http://timestamp.sectigo.com"
             )
             $signed = $false
             foreach ($timestamp in $timestamps) {
