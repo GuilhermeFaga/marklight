@@ -53,6 +53,13 @@ fn is_fence(event: &Event<'_>) -> bool {
 }
 
 pub(crate) const TASK_CHECKBOX_SIZE: f32 = 20.0;
+const UNCHECKED_CHECKBOX_ALPHA: f32 = 0.55;
+
+/// Unchecked task checkboxes use a faded tone of the theme's muted text color,
+/// shared by Live Preview markers and Read mode checkbox outlines.
+pub(crate) fn unchecked_checkbox_color(colors: &ThemeColors) -> Color {
+    rgb(colors.text_muted).alpha(UNCHECKED_CHECKBOX_ALPHA)
+}
 
 struct TaskMarker {
     bracket: usize,
@@ -637,7 +644,11 @@ impl Editor<'_> {
         let (len, replacement) = if src.starts_with(['-', '+', '*']) {
             if let Some(task) = task_marker(src) {
                 if self.inactive(&(start..start + task.len)) {
-                    color = rgb(self.colors.accent);
+                    color = if task.checked {
+                        rgb(self.colors.accent)
+                    } else {
+                        unchecked_checkbox_color(self.colors)
+                    };
                     size = Some(TASK_CHECKBOX_SIZE);
                 }
                 (task.len, Some(if task.checked { "☑ " } else { "☐ " }))

@@ -260,6 +260,58 @@ mod tests {
         }
     }
 
+    struct TaskDoc(MarkdownStyle);
+
+    fn task_doc_view(doc: &TaskDoc, _cx: &mut rune::Cx<TaskDoc>) -> rune::El {
+        rune_kit::Markdown::new("- [ ] open\n- [x] done").render(&doc.0)
+    }
+
+    #[test]
+    fn checkbox_style_mutes_unchecked_and_keeps_checked_accent() {
+        let theme = resolve_theme(&builtins(), "catppuccin-mocha").clone();
+        let colors = compute_colors(&theme);
+        let kit = build_kit(&colors);
+        let style = build_markdown_style(&colors, &kit);
+        let muted = crate::markdown::unchecked_checkbox_color(&colors);
+        let accent = rgb_to_color(colors.accent);
+        let checkbox = kit.metrics.checkbox.expect("checkbox colors");
+        assert_eq!(checkbox.size, crate::markdown::TASK_CHECKBOX_SIZE);
+        assert_eq!(checkbox.fill, accent);
+        assert_eq!(checkbox.border, accent);
+        assert_eq!(checkbox.mark, rgb_to_color(colors.editor_bg));
+        assert_eq!(checkbox.unchecked_fill, Some(rune::Color::TRANSPARENT));
+        assert_eq!(checkbox.unchecked_border, Some(muted));
+        assert_eq!(muted, rgb_to_color(colors.text_muted).alpha(0.55));
+        assert_ne!(muted, accent);
+
+        let mut rt = rune::Runtime::new(
+            TaskDoc(style),
+            task_doc_view,
+            (400.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let rows: Vec<_> = elements.iter().filter(|el| el.role == "checkbox").collect();
+        assert_eq!(rows.len(), 2);
+        for (row, checked) in [(&rows[0], false), (&rows[1], true)] {
+            let control = elements
+                .iter()
+                .find(|el| el.path == format!("{}/control", row.path))
+                .expect("checkbox control");
+            assert_eq!(
+                control.border_color,
+                Some(if checked { accent } else { muted })
+            );
+            let fill = if checked {
+                accent
+            } else {
+                rune::Color::TRANSPARENT
+            };
+            assert_eq!(control.fill, fill);
+        }
+    }
+
     #[test]
     fn contrast_on_rendered_surfaces() {
         let mut themes = builtins();

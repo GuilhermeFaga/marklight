@@ -255,10 +255,16 @@ fn enter_on_non_tasks_fences_markers_and_cross_line_selections_is_ignored() {
 fn task_checkboxes_render_larger_on_inactive_lines_only() {
     let src = "- [ ] open\n- [x] done\n- [~] active";
     let inactive = preview(src);
-    for (marker, replacement) in [("- [ ] ", "☐ "), ("- [x] ", "☑ "), ("- [~] ", "☐ ")] {
+    let muted = rgb(C.text_muted).alpha(0.55);
+    assert_ne!(muted, rgb(C.accent));
+    for (marker, replacement, color) in [
+        ("- [ ] ", "☐ ", muted),
+        ("- [x] ", "☑ ", rgb(C.accent)),
+        ("- [~] ", "☐ ", muted),
+    ] {
         let sp = span(src, &inactive.spans, marker);
         assert_eq!(sp.size, Some(20.0), "{marker:?}");
-        assert_eq!(sp.color, Some(rgb(C.accent)), "{marker:?}");
+        assert_eq!(sp.color, Some(color), "{marker:?}");
         assert!(
             inactive
                 .replacements
@@ -338,20 +344,21 @@ fn inline_styles_and_source_delimiters() {
 
 #[test]
 fn block_markers_preserve_indentation_and_reveal() {
+    let muted = rgb(C.text_muted).alpha(0.55);
     for (marker, replacement, color) in [
-        ("- ", "• ", C.list_marker),
-        ("* ", "• ", C.list_marker),
-        ("+ ", "• ", C.list_marker),
-        ("- [ ] ", "☐ ", C.accent),
-        ("- [x] ", "☑ ", C.accent),
-        ("- [X] ", "☑ ", C.accent),
-        ("- [~] ", "☐ ", C.accent),
-        ("> ", "│ ", C.quote_rule),
+        ("- ", "• ", rgb(C.list_marker)),
+        ("* ", "• ", rgb(C.list_marker)),
+        ("+ ", "• ", rgb(C.list_marker)),
+        ("- [ ] ", "☐ ", muted),
+        ("- [x] ", "☑ ", rgb(C.accent)),
+        ("- [X] ", "☑ ", rgb(C.accent)),
+        ("- [~] ", "☐ ", muted),
+        ("> ", "│ ", rgb(C.quote_rule)),
     ] {
         let s = format!("  {marker}Olá");
         let d = preview(&s);
         assert_eq!(d.replacements, [(2..2 + marker.len(), replacement.into())]);
-        assert_eq!(span(&s, &d.spans, marker).color, Some(rgb(color)));
+        assert_eq!(span(&s, &d.spans, marker).color, Some(color));
         let active = compute_live_decorations(&s, 0..=0, &C);
         assert!(active.replacements.is_empty());
         assert_eq!(

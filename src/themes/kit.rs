@@ -1,6 +1,6 @@
 use crate::{
     domain::{Rgb, ThemeColors},
-    markdown::TASK_CHECKBOX_SIZE,
+    markdown::{TASK_CHECKBOX_SIZE, unchecked_checkbox_color},
     themes::OmarchyStyle,
 };
 use rune_kit::{CheckboxColors, Kit, MarkdownStyle, Radius};
@@ -79,7 +79,7 @@ pub fn build_kit_for(colors: &ThemeColors, style: Option<&OmarchyStyle>) -> Kit 
     checkbox.border = rgb_to_color(colors.accent);
     checkbox.mark = rgb_to_color(colors.editor_bg);
     checkbox.unchecked_fill = Some(rune::Color::TRANSPARENT);
-    checkbox.unchecked_border = Some(rgb_to_color(colors.text_muted));
+    checkbox.unchecked_border = Some(unchecked_checkbox_color(colors));
     kit.metrics.checkbox = Some(checkbox);
     kit
 }
@@ -106,6 +106,6 @@ pub fn build_markdown_style(colors: &ThemeColors, kit: &Kit) -> MarkdownStyle {
             rgb_to_color(colors.accent),
             rgb_to_color(colors.editor_bg),
             rune::Color::TRANSPARENT,
-            rgb_to_color(colors.text_muted),
+            unchecked_checkbox_color(colors),
         )
 }
