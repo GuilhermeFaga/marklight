@@ -64,6 +64,47 @@ function Find-SignTool {
 switch ($Action) {
     "Build" {
         $target = "x86_64-pc-windows-msvc"
+        cargo fetch --locked --target $target
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo fetch failed with exit code $LASTEXITCODE"
+        }
+
+        # The pinned Rune rev omits Win32_System_Variant from its windows
+        # crate features unless Rune's media feature is enabled. Enable the
+        # feature in the fetched dependency manifest so jump_list's
+        # PROPVARIANT/IPropertyStore APIs compile without touching Cargo.lock.
+        $metaArgs = @(
+            "metadata", "--locked", "--format-version", "1",
+            "--filter-platform", $target
+        )
+        $metadataJson = & cargo @metaArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo metadata failed with exit code $LASTEXITCODE"
+        }
+        $metadata = $metadataJson | ConvertFrom-Json
+        $runePackage = $metadata.packages |
+            Where-Object { $_.name -eq "rune" } |
+            Select-Object -First 1
+        if (-not $runePackage) {
+            throw "Could not find the rune dependency in cargo metadata"
+        }
+        $manifestPath = $runePackage.manifest_path
+        $manifest = Get-Content -Raw -Path $manifestPath
+        if (-not $manifest.Contains("Win32_System_Variant")) {
+            $needle = @(
+                '"Win32_UI_Shell_PropertiesSystem",',
+                '"Win32_UI_WindowsAndMessaging"]'
+            ) -join " "
+            if (-not $manifest.Contains($needle)) {
+                throw "Could not locate Rune windows dependency features"
+            }
+            $prefix = $needle.Substring(0, $needle.Length - 1)
+            $replacement = $prefix + ', "Win32_System_Variant"]'
+            $patched = $manifest.Replace($needle, $replacement)
+            Set-Content -Path $manifestPath -Value $patched -NoNewline
+            Write-Host "Patched Rune manifest with Win32_System_Variant"
+        }
+
         cargo build --release --locked --target $target
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
