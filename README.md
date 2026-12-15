@@ -36,13 +36,13 @@ cargo run
 ./scripts/build-appimage.sh
 ```
 
-Output: `dist/Marklight-0.4.0-x86_64.AppImage`.
+Output: `dist/Marklight-0.4.1-x86_64.AppImage`.
 
 ## Build Windows x64
 
 Windows builds run in GitHub Actions on `windows-latest` (`.github/workflows/windows-release.yml`). Pull requests and manual dispatches build, Authenticode-sign, and verify `marklight.exe`, then upload the `marklight-windows-x64` artifact (executable, `.sha256` checksum, and public certificate). Fork pull requests build unsigned because repository secrets are not exposed to them. Pushing a `v*` tag publishes `Marklight-<version>-x86_64.exe`, its `.sha256` checksum, and `marklight-codesign.cer` to that GitHub release.
 
-The executable uses the static MSVC runtime, so it has no separate Visual C++ redistributable requirement and still loads Windows system DLLs dynamically through Rune. On Windows, `~` expands from `%USERPROFILE%` when `HOME` is unset, so configuration lives in `%USERPROFILE%\.config\marklight\` and the default notes folder is `%USERPROFILE%\Documents\Marklight`.
+The executable uses the static MSVC runtime (no separate Visual C++ redistributable requirement) and is built for the Windows GUI subsystem, so launching it does not open a console window; CI verifies the PE subsystem is Windows GUI (2). It still loads Windows system DLLs dynamically through Rune. On Windows, `~` expands from `%USERPROFILE%` when `HOME` is unset, so configuration lives in `%USERPROFILE%\.config\marklight\` and the default notes folder is `%USERPROFILE%\Documents\Marklight`.
 
 ### Code signing and trusting the Windows build
 
