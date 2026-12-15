@@ -113,8 +113,16 @@ switch ($Action) {
         if (-not (Test-Path $exe)) {
             throw "Expected executable not found at $exe"
         }
-        $size = (Get-Item $exe).Length
-        Write-Host "Built $exe ($size bytes)"
+        $bytes = [System.IO.File]::ReadAllBytes($exe)
+        if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) {
+            throw "Built executable is not a valid PE file: $exe"
+        }
+        $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+        $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+        if ($subsystem -ne 2) {
+            throw "Expected Windows GUI subsystem (2) to avoid a console window, got subsystem $subsystem"
+        }
+        Write-Host "Built $exe ($($bytes.Length) bytes, PE subsystem: Windows GUI)"
         break
     }
 
