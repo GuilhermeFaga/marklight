@@ -166,8 +166,9 @@ switch ($Action) {
             $pfxBytes = [Convert]::FromBase64String($base64)
             [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
             $timestamps = @(
-                "http://timestamp.digicert.com",
                 "https://timestamp.digicert.com",
+                "http://timestamp.digicert.com",
+                "https://timestamp.sectigo.com",
                 "http://timestamp.sectigo.com"
             )
             $signed = $false
@@ -214,14 +215,17 @@ switch ($Action) {
         $resolvedCert = (Resolve-Path $certPath).Path
         $publicCert = [X509Certificate2]::new($resolvedCert)
         $expected = $publicCert.Thumbprint.ToUpperInvariant()
+        # A self-signed build needs its public cert trusted on the runner.
         # Headless windows-latest blocks on the CurrentUser\Root confirmation
-        # prompt, so trust the committed public cert in the machine root store
-        # (the runner is elevated) before verifying the Authenticode chain.
-        $importArgs = @{
-            FilePath = $certPath
-            CertStoreLocation = "Cert:\LocalMachine\Root"
+        # prompt, so import it into the elevated machine root store. A
+        # CA-issued cert must validate through the public chain instead.
+        if ($publicCert.Subject -eq $publicCert.Issuer) {
+            $importArgs = @{
+                FilePath = $certPath
+                CertStoreLocation = "Cert:\LocalMachine\Root"
+            }
+            $null = Import-Certificate @importArgs
         }
-        $null = Import-Certificate @importArgs
 
         $signature = Get-AuthenticodeSignature -FilePath $exe
         Write-Host "Authenticode status: $($signature.Status)"
@@ -243,7 +247,7 @@ switch ($Action) {
             ) -join " "
             throw $message
         }
-        if ($signer.Subject -notmatch 'CN\s*=\s*Marklight\b') {
+        if ($signer.Subject -ne $publicCert.Subject) {
             throw "Unexpected signer subject: $($signer.Subject)"
         }
         $stamper = $signature.TimeStamperCertificate
