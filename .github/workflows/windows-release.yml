@@ -2,6 +2,18 @@ name: Windows Release
 
 on:
   workflow_dispatch:
+    inputs:
+      static_crt:
+        description: >-
+          Link MSVC CRT statically (+crt-static). Disabled by default to reduce
+          AV false positives.
+        type: boolean
+        default: false
+      require_ca_cert:
+        description: >-
+          Fail verification if the signing certificate is self-signed.
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -10,6 +22,7 @@ on:
       - ".github/workflows/windows-release.yml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
       - "packaging/windows/**"
       - "scripts/build-windows.ps1"
       - "src/**"
@@ -49,9 +62,12 @@ jobs:
       - name: Build release executable
         shell: pwsh
         env:
-          # Static MSVC CRT keeps marklight.exe standalone; Rune still
-          # resolves Windows system DLLs dynamically at runtime.
-          RUSTFLAGS: "-C target-feature=+crt-static"
+          # Static MSVC CRT is opt-in via workflow_dispatch input static_crt;
+          # the dynamic CRT stays the default to reduce AV heuristic false
+          # positives. Rune resolves Windows system DLLs dynamically either way.
+          RUSTFLAGS: >-
+            ${{ inputs.static_crt == true
+            && '-C target-feature=+crt-static' || '' }}
         run: ./scripts/build-windows.ps1 -Action Build
 
       - name: Stage executable and locate signtool
@@ -63,22 +79,43 @@ jobs:
         id: sign
         shell: pwsh
         env:
+          WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE }}
           WINDOWS_SIGNING_PFX_BASE64: >-
             ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
           WINDOWS_SIGNING_PFX_PASSWORD: >-
             ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
+          AZURE_KEY_VAULT_CERT_NAME: ${{ secrets.AZURE_KEY_VAULT_CERT_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
+          ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
+          ESIGNER_CREDENTIAL_ID: ${{ secrets.ESIGNER_CREDENTIAL_ID }}
+          ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          ESIGNER_CODESIGNTOOL_PATH: ${{ vars.ESIGNER_CODESIGNTOOL_PATH }}
+          WINDOWS_SIGNING_COMMAND: ${{ secrets.WINDOWS_SIGNING_COMMAND }}
         run: ./scripts/build-windows.ps1 -Action Sign
 
       - name: Verify Authenticode signature
+        id: verify
         if: steps.sign.outputs.signed == 'true'
         shell: pwsh
+        env:
+          WINDOWS_REQUIRE_CA_CERT: >-
+            ${{ inputs.require_ca_cert == true
+            || vars.WINDOWS_REQUIRE_CA_CERT == 'true' }}
+          WINDOWS_SIGNING_CERT_THUMBPRINT: >-
+            ${{ vars.WINDOWS_SIGNING_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_CERT_SUBJECT: ${{ vars.WINDOWS_SIGNING_CERT_SUBJECT }}
         run: ./scripts/build-windows.ps1 -Action Verify
 
-      - name: Package executable, checksum, and certificate
+      - name: Package executable, checksum, and optional certificate
         id: package
         shell: pwsh
         env:
           SIGNED: ${{ steps.sign.outputs.signed }}
+          CA_ISSUED: ${{ steps.verify.outputs.ca_issued }}
         run: ./scripts/build-windows.ps1 -Action Package
 
       - name: Upload Windows artifact
@@ -120,7 +157,11 @@ jobs:
             gh release create "$TAG" -R "$REPO" \
               --title "Marklight $TAG" --generate-notes
           fi
-          gh release upload "$TAG" -R "$REPO" --clobber \
-            dist/Marklight-*-x86_64.exe \
-            dist/Marklight-*-x86_64.exe.sha256 \
-            dist/marklight-codesign.cer
+          upload_files=(
+            dist/Marklight-*-x86_64.exe
+            dist/Marklight-*-x86_64.exe.sha256
+          )
+          if [[ -f dist/marklight-codesign.cer ]]; then
+            upload_files+=(dist/marklight-codesign.cer)
+          fi
+          gh release upload "$TAG" -R "$REPO" --clobber "${upload_files[@]}"

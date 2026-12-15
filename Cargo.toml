@@ -5,11 +5,9 @@ edition = "2024"
 resolver = "3"
 
 [profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+opt-level = 3
+lto = "thin"
+strip = "debuginfo"
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -17,6 +15,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9", default-features = false, features = ["markdown", "syntax"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "861363b587f58623ce345c2816f49cc5b22607f9" }
