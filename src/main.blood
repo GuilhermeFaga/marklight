@@ -1,7 +1,7 @@
 /// Entrypoint for the native Marklight desktop application (Blood rewrite).
 namespace marklight
 
-pub const VERSION_LINE: str = "marklight 0.4.1 (blood)"
+pub const VERSION_LINE: str = "marklight 0.5.0 (blood)"
 
 priv fn last_slash(path: str) -> i64 {
     let idx: i64 = -1i64
