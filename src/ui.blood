@@ -683,93 +683,106 @@ priv fn map_strikes_display(strikes: Vec<marklight.domain.ByteRange>, segs: Vec<
     out
 }
 
+// Find the first line whose end > pos via binary search (handles overlapping/multi-line spans).
+priv fn find_line_for_byte(ends: Vec<u64>, pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if ends[mid] <= pos {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 // Split mapped spans at line boundaries so each span belongs to one line.
 priv fn split_spans_lines(spans: Vec<marklight.domain.StyleSpan>, starts: Vec<u64>, ends: Vec<u64>) -> Vec<marklight.domain.StyleSpan> {
     let out: Vec<marklight.domain.StyleSpan> = []
     let nlines = starts.len()
-    let li: u64 = 0
     let n = spans.len()
     let i: u64 = 0
     while i < n {
         let sp = spans[i]
-        let s = std.num.max<u64>(sp.start, starts[li])
-        let e = std.num.min<u64>(sp.end, ends[li])
-        if e > s {
-            out.push(span_with_bounds(sp, s, e))
-        }
-        let k = li
-        while k < nlines && starts[k] < sp.end {
-            let s2 = std.num.max<u64>(sp.start, starts[k])
-            let e2 = std.num.min<u64>(sp.end, ends[k])
-            if e2 > s2 {
-                out.push(span_with_bounds(sp, s2, e2))
+        if sp.end > sp.start {
+            let k = find_line_for_byte(ends, sp.start)
+            while k < nlines && starts[k] < sp.end {
+                let s2 = std.num.max<u64>(sp.start, starts[k])
+                let e2 = std.num.min<u64>(sp.end, ends[k])
+                if e2 > s2 {
+                    out.push(span_with_bounds(sp, s2, e2))
+                }
+                if sp.end <= ends[k] {
+                    break
+                }
+                k += 1u64
             }
-            if sp.end <= ends[k] {
-                break
-            }
-            k += 1
         }
-        if k < nlines {
-            li = k
-        }
-        i += 1
+        i += 1u64
     }
+    out.sort_by(|a: marklight.domain.StyleSpan, b: marklight.domain.StyleSpan| -> std.Ordering {
+        cmp_span(a, b)
+    })
     out
 }
 
 priv fn split_strikes_lines(strikes: Vec<marklight.domain.ByteRange>, starts: Vec<u64>, ends: Vec<u64>) -> Vec<marklight.domain.ByteRange> {
     let out: Vec<marklight.domain.ByteRange> = []
     let nlines = starts.len()
-    let li: u64 = 0
     let n = strikes.len()
     let i: u64 = 0
     while i < n {
         let sr = strikes[i]
-        let k = li
-        while k < nlines && starts[k] < sr.end {
-            let s2 = std.num.max<u64>(sr.start, starts[k])
-            let e2 = std.num.min<u64>(sr.end, ends[k])
-            if e2 > s2 {
-                out.push(marklight.domain.ByteRange.new(s2, e2))
+        if sr.end > sr.start {
+            let k = find_line_for_byte(ends, sr.start)
+            while k < nlines && starts[k] < sr.end {
+                let s2 = std.num.max<u64>(sr.start, starts[k])
+                let e2 = std.num.min<u64>(sr.end, ends[k])
+                if e2 > s2 {
+                    out.push(marklight.domain.ByteRange.new(s2, e2))
+                }
+                if sr.end <= ends[k] {
+                    break
+                }
+                k += 1u64
             }
-            if sr.end <= ends[k] {
-                break
-            }
-            k += 1
         }
-        if k < nlines {
-            li = k
-        }
-        i += 1
+        i += 1u64
     }
+    out.sort_by(|a: marklight.domain.ByteRange, b: marklight.domain.ByteRange| -> std.Ordering {
+        cmp_range(a, b)
+    })
     out
 }
 
 priv fn split_links_lines(links: Vec<marklight.domain.LinkSpan>, starts: Vec<u64>, ends: Vec<u64>) -> Vec<marklight.domain.LinkSpan> {
     let out: Vec<marklight.domain.LinkSpan> = []
     let nlines = starts.len()
-    let li: u64 = 0
     let n = links.len()
     let i: u64 = 0
     while i < n {
         let lk = links[i].clone()
-        let k = li
-        while k < nlines && starts[k] < lk.end {
-            let s2 = std.num.max<u64>(lk.start, starts[k])
-            let e2 = std.num.min<u64>(lk.end, ends[k])
-            if e2 > s2 {
-                out.push(marklight.domain.LinkSpan.new(s2, e2, lk.url))
+        if lk.end > lk.start {
+            let k = find_line_for_byte(ends, lk.start)
+            while k < nlines && starts[k] < lk.end {
+                let s2 = std.num.max<u64>(lk.start, starts[k])
+                let e2 = std.num.min<u64>(lk.end, ends[k])
+                if e2 > s2 {
+                    out.push(marklight.domain.LinkSpan.new(s2, e2, lk.url.clone()))
+                }
+                if lk.end <= ends[k] {
+                    break
+                }
+                k += 1u64
             }
-            if lk.end <= ends[k] {
-                break
-            }
-            k += 1
         }
-        if k < nlines {
-            li = k
-        }
-        i += 1
+        i += 1u64
     }
+    out.sort_by(|a: marklight.domain.LinkSpan, b: marklight.domain.LinkSpan| -> std.Ordering {
+        cmp_link(a, b)
+    })
     out
 }
 
@@ -2625,30 +2638,27 @@ pub fn run_desktop(move state: marklight.domain.AppState) -> u8 needs { std.sys.
         let got = MlHost.ml_host_poll(host, timeout, mut events.slice_mut(0u64, 64u64), 64u32)
         let redraw = false
         let n: u64 = if got > 0 { got.to_u64() } else { 0u64 }
-        if n == 0u64 {
-            if timed {
-                if tick(mut st) {
+        let k: u64 = 0
+        while k < n {
+            let me = events[k]
+            if me.kind == EV_RESIZE {
+                session.layout.width = me.a
+                session.layout.height = me.b
+                redraw = true
+            } else if me.kind == EV_CLOSE {
+                session.close_requested = true
+                redraw = true
+            } else {
+                let ev = UiEvent { kind: me.kind, mods: me.mods, a: me.a, b: me.b }
+                if handle_event(mut session, mut st, ev) {
                     redraw = true
                 }
             }
-        } else {
-            let k: u64 = 0
-            while k < n {
-                let me = events[k]
-                if me.kind == EV_RESIZE {
-                    session.layout.width = me.a
-                    session.layout.height = me.b
-                    redraw = true
-                } else if me.kind == EV_CLOSE {
-                    session.close_requested = true
-                    redraw = true
-                } else {
-                    let ev = UiEvent { kind: me.kind, mods: me.mods, a: me.a, b: me.b }
-                    if handle_event(mut session, mut st, ev) {
-                        redraw = true
-                    }
-                }
-                k += 1u64
+            k += 1u64
+        }
+        if timed {
+            if tick(mut st) {
+                redraw = true
             }
         }
         if session.close_requested {

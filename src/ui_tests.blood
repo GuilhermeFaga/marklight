@@ -884,3 +884,41 @@ test "ui e2e: raw and preview editing, task Enter continuation and overlays" {
         assert state.base_dir_resolved == folder2
     }
 }
+
+// ---------------------------------------------------------------------------
+// 17. Overlapping / multi-line styled spans and links
+// ---------------------------------------------------------------------------
+
+test "ui e2e: multi-line link with nested bold keeps bold face and link hits on both lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-multiline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "multi.md", "[**bold**\nsecond](https://example.com)\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "multi.md")
+        // Switch to Read mode so all lines are decorated cleanly.
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
+        let saw_bold = false
+        for op in s.frame.ops {
+            match op {
+                .Text { text, face, .. } => {
+                    if text.contains("bold") && face == FACE_BOLD {
+                        saw_bold = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_bold
+        let link_hits: u64 = 0u64
+        for h in s.frame.hits {
+            if h.kind == HIT_OPEN_LINK && h.text == "https://example.com" {
+                link_hits += 1u64
+            }
+        }
+        assert link_hits >= 2u64
+    }
+}

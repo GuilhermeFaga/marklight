@@ -585,7 +585,7 @@ static uint32_t pump_once(MlHost *h, int timeout_ms, int skip_poll_if_queued) {
     }
 
     if (skip_poll_if_queued && h->q_count > 0u) return h->q_count;
-    if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms < -1) timeout_ms = -1;
     if (h->wl.display_prepare_read(h->dpy) < 0) {
         if (h->wl.display_dispatch_pending(h->dpy) < 0) h->dead = 1;
         if (h->wl.display_flush(h->dpy) < 0 && errno != EAGAIN) h->dead = 1;
@@ -1151,12 +1151,24 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
                                                 WL_SEAT_GET_POINTER, h->if_pointer);
         if (h->ptr)
             (void)h->wl.proxy_add_listener((struct wl_proxy *)h->ptr, &k_pointer_listener, h);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && h->ptr) {
+        if (h->wl.proxy_get_version((struct wl_proxy *)h->ptr) >= 3u)
+            proxy_destroy_req(h, (struct wl_proxy *)h->ptr, WL_POINTER_RELEASE);
+        else
+            h->wl.proxy_destroy((struct wl_proxy *)h->ptr);
+        h->ptr = NULL;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !h->kbd) {
         h->kbd = (struct wl_keyboard *)new_proxy(h, (struct wl_proxy *)seat,
                                                  WL_SEAT_GET_KEYBOARD, h->if_keyboard);
         if (h->kbd)
             (void)h->wl.proxy_add_listener((struct wl_proxy *)h->kbd, &k_keyboard_listener, h);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && h->kbd) {
+        if (h->wl.proxy_get_version((struct wl_proxy *)h->kbd) >= 3u)
+            proxy_destroy_req(h, (struct wl_proxy *)h->kbd, WL_KEYBOARD_RELEASE);
+        else
+            h->wl.proxy_destroy((struct wl_proxy *)h->kbd);
+        h->kbd = NULL;
     }
 }
 
@@ -1928,6 +1940,12 @@ static void host_cleanup(MlHost *h) {
         if (h->xdg_surf) proxy_destroy_req(h, (struct wl_proxy *)h->xdg_surf, XDG_SURFACE_DESTROY);
         if (h->surface) proxy_destroy_req(h, (struct wl_proxy *)h->surface, WL_SURFACE_DESTROY);
         if (h->buffer) proxy_destroy_req(h, (struct wl_proxy *)h->buffer, WL_BUFFER_DESTROY);
+        for (int i = 0; i < 4; i++) {
+            if (h->retired[i].used && h->retired[i].buffer) {
+                proxy_destroy_req(h, (struct wl_proxy *)h->retired[i].buffer, WL_BUFFER_DESTROY);
+                h->retired[i].buffer = NULL;
+            }
+        }
         if (h->deco_mgr) proxy_destroy_req(h, (struct wl_proxy *)h->deco_mgr, ZXDG_DECORATION_MANAGER_DESTROY);
         if (h->wm_base) proxy_destroy_req(h, (struct wl_proxy *)h->wm_base, XDG_WM_BASE_DESTROY);
         if (h->seat) {
@@ -1945,9 +1963,10 @@ static void host_cleanup(MlHost *h) {
     }
     for (int i = 0; i < 4; i++) {
         if (h->retired[i].used) {
-            if (h->retired[i].buffer && h->wl.proxy_destroy)
-                h->wl.proxy_destroy((struct wl_proxy *)h->retired[i].buffer);
+            h->retired[i].buffer = NULL;
             if (h->retired[i].map) munmap(h->retired[i].map, h->retired[i].size);
+            h->retired[i].map = NULL;
+            h->retired[i].used = 0;
         }
     }
     if (h->map) munmap(h->map, h->map_size);
