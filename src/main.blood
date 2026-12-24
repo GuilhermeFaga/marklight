@@ -1,5 +1,35 @@
+/// Entrypoint for the native Marklight desktop application (Blood rewrite).
 namespace marklight
 
+pub const VERSION_LINE: str = "marklight 0.4.1 (blood)"
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let want_version = false
+        for arg in args {
+            if arg == "--version" || arg == "-V" {
+                want_version = true
+            }
+        }
+        if want_version {
+            let ok = try {
+                std.sys.Stdio.write_out("marklight 0.4.1 (blood)\n")?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok { return 0u8 }
+            return 1u8
+        }
+        let state = marklight.app.initial_state()
+        ui.app.run(
+            "Marklight",
+            1180.0,
+            760.0,
+            move state,
+            marklight.ui.render_app,
+            marklight.ui.on_app,
+        )
+    }
 }
