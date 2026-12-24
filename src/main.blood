@@ -6,6 +6,15 @@ pub const VERSION_LINE: str = "marklight 0.4.1 (blood)"
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "--bench" {
+            let bench_args: Vec<str> = []
+            let i: u64 = 1
+            while i < args.len() {
+                bench_args.push(args[i].clone())
+                i += 1
+            }
+            return marklight.bench.run_with_args(bench_args)
+        }
         let want_version = false
         for arg in args {
             if arg == "--version" || arg == "-V" {

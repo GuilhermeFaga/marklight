@@ -610,54 +610,32 @@ test "non-finite shell values use defaults and finite geometry" {
     }
 }
 
-priv fn tcopy_opt(src: str, dst: str) -> bool needs { std.sys.Fs } {
-    try {
-        let t = std.sys.Fs.read_text(src)?
-        std.sys.write_text(dst, t)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-        std.Malformed { .. } => false,
-    }
-}
-
-test "bench fixtures discover 40 themes, 2 errors and an Omarchy theme" {
+test "self-contained fixture batch discovers 40 themes, 2 errors and Omarchy" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let env_paths = default_omarchy_paths()
         assert env_paths.config_home.len() > 0
         assert env_paths.state_home.len() > 0
         assert env_paths.install_root.len() > 0
-        let discovery = discover_themes("/tmp/marklight-bench-fixtures/themes_dir")
-        assert discovery.themes.len() == 40
-        assert discovery.errors.len() == 2
-        let root = "/tmp/marklight-bench-fixtures/omarchy_root"
-        let paths = marklight.domain.OmarchyPaths.new(
-            std.path.join(root, "config"),
-            std.path.join(root, "state"),
-            std.path.join(root, "install"),
-        )
-        match discover_omarchy(paths) {
-            .Ready(s) => {
-                assert s.definition.name == "Omarchy · Tea House"
-                assert s.style.rounding > 0.0
-                assert s.definition.palette[0] != marklight.domain.rgb(0, 0, 0)
-                assert s.definition.palette[13] != marklight.domain.rgb(0, 0, 0)
-                let colors = compute_colors_for(s.definition.clone(), .Some(s))
-                assert colors.editor_bg != marklight.domain.rgb(0, 0, 0)
-                assert colors.accent != marklight.domain.rgb(0, 0, 0)
-            }
-            .Failed(message) => {
-                // The fixture's accent "rgba(170bbccff)" has 9 hex digits; the Rust
-                // reference parse_color rejects it, so parity keeps the same verdict.
-                assert message.contains("accent")
-            }
-            .Absent => assert false,
-        }
 
-        // Same fixture tree with a valid accent must resolve with non-zero geometry/colors.
-        let td = std.r#test.TempDir.with_prefix("themes-fixture")?
+        let td = std.r#test.TempDir.with_prefix("themes-batch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let tmp = std.r#test.TempDir.path(td)
+        let tdir = std.path.join(tmp, "themes")
+        std.sys.Fs.make_dir_all(tdir)?
+
+        let idx: u64 = 1
+        while idx <= 32 {
+            let content = "system: base16\nscheme: Dropin $idx\nauthor: Test\nbase00: \"101418\"\nbase01: \"181c20\"\nbase02: \"222830\"\nbase03: \"55606e\"\nbase04: \"8894a2\"\nbase05: \"dce4ec\"\nbase06: \"eaf0f6\"\nbase07: \"ffffff\"\nbase08: \"e06c75\"\nbase09: \"d19a66\"\nbase0A: \"e5c07b\"\nbase0B: \"98c379\"\nbase0C: \"56b6c2\"\nbase0D: \"61afef\"\nbase0E: \"c678dd\"\nbase0F: \"be5046\"\n"
+            std.sys.write_text(std.path.join(tdir, "dropin-$idx.yaml"), content)?
+            idx += 1
+        }
+        std.sys.write_text(std.path.join(tdir, "broken-missing.yaml"), "scheme: Broken\nauthor: Test\nbase00: '000000'\n")?
+        std.sys.write_text(std.path.join(tdir, "broken-hex.yaml"), "scheme: Broken\nauthor: Test\nbase00: 'zzzzzz'\n")?
+
+        let discovery = discover_themes(tdir)
+        assert discovery.themes.len() == 40
+        assert discovery.errors.len() == 2
+
         let cfg = std.path.join(tmp, "config")
         let st = std.path.join(tmp, "state")
         let inst = std.path.join(tmp, "install")
@@ -665,21 +643,11 @@ test "bench fixtures discover 40 themes, 2 errors and an Omarchy theme" {
         std.sys.Fs.make_dir_all(std.path.join(inst, "default/hypr"))?
         std.sys.Fs.make_dir_all(std.path.join(st, "omarchy/current/theme"))?
         std.sys.Fs.make_dir_all(std.path.join(st, "omarchy/toggles/hypr"))?
-        let _ = tcopy_opt(std.path.join(root, "config/hypr/looknfeel.lua"), std.path.join(cfg, "hypr/looknfeel.lua"))
-        let _ = tcopy_opt(std.path.join(root, "install/default/hypr/looknfeel.lua"), std.path.join(inst, "default/hypr/looknfeel.lua"))
-        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme.name"), std.path.join(st, "omarchy/current/theme.name"))
-        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme/shell.toml"), std.path.join(st, "omarchy/current/theme/shell.toml"))
-        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme/hyprland.lua"), std.path.join(st, "omarchy/current/theme/hyprland.lua"))
-        let fixture_colors = std.sys.Fs.read_text(std.path.join(root, "state/omarchy/current/theme/colors.toml"))?
-        let patched = fixture_colors.replace("rgba(170bbccff)", "#aabbcc")
-        std.sys.write_text(std.path.join(st, "omarchy/current/theme/colors.toml"), patched)?
-        let fixture_toggles = std.sys.Fs.list(std.path.join(root, "state/omarchy/toggles/hypr"))?
-        for entry in fixture_toggles {
-            let name = entry.name.clone()
-            if name.ends_with(".lua") {
-                let _ = tcopy_opt(std.path.join(std.path.join(root, "state/omarchy/toggles/hypr"), name), std.path.join(std.path.join(st, "omarchy/toggles/hypr"), name))
-            }
-        }
+        std.sys.write_text(std.path.join(st, "omarchy/current/theme.name"), "tea-house\n")?
+        std.sys.write_text(std.path.join(st, "omarchy/current/theme/colors.toml"), "background = '#101418'\nforeground = '#eef2f5'\naccent = 'rgba(aabbccff)'\n")?
+        std.sys.write_text(std.path.join(st, "omarchy/current/theme/shell.toml"), "[controls]\nnormal-border-width = 2\n[popups]\nborder-width = 3\n")?
+        std.sys.write_text(std.path.join(cfg, "hypr/looknfeel.lua"), "hl.config({ decoration = { rounding = 12 }, general = { border_size = 5 } })\n")?
+
         let tmp_paths = marklight.domain.OmarchyPaths.new(cfg, st, inst)
         let snapshot = match discover_omarchy(tmp_paths) {
             .Ready(s) => s,

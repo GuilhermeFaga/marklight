@@ -15,7 +15,8 @@ set -euo pipefail
 RUNS="${RUNS:-5}"
 FIXTURES="${FIXTURES:-/tmp/marklight-bench-fixtures}"
 RUST_BIN="${RUST_BIN:-/tmp/marklight-rust-target/release/marklight_bench}"
-BLOOD_BIN="${BLOOD_BIN:-/tmp/marklight-blood-bench}"
+BLOOD_BIN="${BLOOD_BIN:-/tmp/marklight-blood-app}"
+BLOOD_PREFIX="${BLOOD_PREFIX:---bench}"
 OUT_DIR="${OUT_DIR:-/tmp/marklight-bench-results}"
 
 WORKLOADS=(md_live md_ops themes storage app_e2e)
@@ -54,7 +55,12 @@ run_one() {
   local impl="$1" bin="$2" workload="$3" run="$4" order="$5"
   local out_file="$OUT_DIR/.stdout.$$" time_file="$OUT_DIR/.time.$$" err_file="$OUT_DIR/.stderr.$$"
   rm -f "$out_file" "$time_file" "$err_file"
-  if ! /usr/bin/time -v -o "$time_file" "$bin" "$workload" "$FIXTURES" >"$out_file" 2>"$err_file"; then
+  local cmd=("$bin")
+  if [ "$impl" = "blood" ] && [ -n "$BLOOD_PREFIX" ]; then
+    cmd+=("$BLOOD_PREFIX")
+  fi
+  cmd+=("$workload" "$FIXTURES")
+  if ! /usr/bin/time -v -o "$time_file" "${cmd[@]}" >"$out_file" 2>"$err_file"; then
     cat "$err_file" >&2
     die "$impl $workload run $run failed"
   fi

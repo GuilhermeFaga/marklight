@@ -924,10 +924,9 @@ priv fn run_one(
     emit(workload, iters, result.0, result.1, result.2, result.3)?
 }
 
-priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
-    let args: Vec<str> = std.os.args()
+priv fn run_cli_args(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
     if args.len() < 2 {
-        fail BenchError { message: "marklight_bench error: usage: marklight_bench <workload> <fixtures_dir> [iters]" }
+        fail BenchError { message: "marklight_bench error: usage: marklight --bench <workload> <fixtures_dir> [iters]" }
     }
     let workload: str = args[0].clone()
     let fixtures: str = args[1].clone()
@@ -972,9 +971,9 @@ priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Bench
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn run_with_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let outcome: Result<(), BenchError> = try {
-        run_cli()?
+        run_cli_args(args)?
         .Ok(())
     } catch {
         e => .Err(e),
@@ -986,4 +985,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             2
         },
     }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    run_with_args(std.os.args())
 }

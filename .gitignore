@@ -1,6 +1,10 @@
 /.blood/
 /dist/
 /target/
+/.canon/
+.qa/
+.pi-lens.json
+/*.png
+*.AppImage
 /marklight
 /marklight-bench
-/.canon/
