@@ -57,3 +57,8 @@ Reproduce with:
 ```bash
 RUNS=5 bash bench/run_bench.sh
 ```
+
+## Packaging notes
+
+- Linux AppImage: `scripts/build-appimage.sh` builds the Blood release binary (`blood build --release --opt 3 --lto thin`) and packages it into `dist/Marklight-0.4.1-<arch>.AppImage`.
+- Windows release workflow and signing: `.github/workflows/windows-release.yml`, `scripts/build-windows.ps1`, and `docs/windows-signing-and-av.md` still target the original Rust/Cargo release pipeline and were left untouched pending Windows Blood `0.x` CI adaptation.

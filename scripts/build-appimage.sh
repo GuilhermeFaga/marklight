@@ -3,15 +3,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="${ARCH:-$(uname -m)}"
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
+VERSION="$(awk -F'"' '/VERSION_LINE/ { split($2, a, " "); print a[2]; exit }' "$ROOT_DIR/src/main.blood")"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
-APPDIR="$ROOT_DIR/target/appimage/Marklight.AppDir"
+BUILD_DIR="$ROOT_DIR/dist/appimage"
+BUILD_BIN="$BUILD_DIR/marklight"
+APPDIR="$BUILD_DIR/Marklight.AppDir"
 OUTPUT="$OUT_DIR/Marklight-${VERSION}-${ARCH}.AppImage"
 
 cd "$ROOT_DIR"
 
-echo "==> Building marklight (release)"
-cargo build --release --locked
+echo "==> Building marklight (Blood release)"
+mkdir -p "$BUILD_DIR"
+blood build --release --opt 3 --lto thin -o "$BUILD_BIN"
 
 echo "==> Assembling AppDir at $APPDIR"
 rm -rf "$APPDIR"
@@ -23,7 +26,7 @@ mkdir -p \
   "$APPDIR/usr/share/metainfo" \
   "$OUT_DIR"
 
-install -m 755 "$ROOT_DIR/target/release/marklight" "$APPDIR/usr/bin/marklight"
+install -m 755 "$BUILD_BIN" "$APPDIR/usr/bin/marklight"
 install -m 644 "$ROOT_DIR/packaging/marklight.desktop" "$APPDIR/marklight.desktop"
 install -m 644 "$ROOT_DIR/packaging/marklight.desktop" "$APPDIR/usr/share/applications/marklight.desktop"
 install -m 644 "$ROOT_DIR/assets/icon-256.png" "$APPDIR/marklight.png"

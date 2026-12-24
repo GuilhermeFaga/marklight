@@ -98,7 +98,7 @@ pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Storage
                 } catch {
                     e => Option.Some(e),
                 }
-                let _synced: Option<std.sys.IoError> = try {
+                let synced: Option<std.sys.IoError> = try {
                     std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
                     Option.None
                 } catch {
@@ -111,6 +111,10 @@ pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Storage
                     e => Option.Some(e),
                 }
                 if wrote is .Some(e) {
+                    let _ = try std.sys.Fs.remove(temp)
+                    fail io_error(e.kind, e.path)
+                }
+                if synced is .Some(e) {
                     let _ = try std.sys.Fs.remove(temp)
                     fail io_error(e.kind, e.path)
                 }
