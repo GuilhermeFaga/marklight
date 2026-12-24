@@ -1,83 +1,95 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<h1 align="center">
+  <img src="assets/marklight.svg" width="262" alt="Marklight">
+</h1>
 
-# Marklight (Blood)
+<p align="center">
+  A lightweight Markdown notepad for Linux on Wayland. Written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
+<p align="center">
+  <a href="https://github.com/GuilhermeFaga/marklight/releases/latest"><strong>Download for Linux</strong></a> ·
+  <a href="#themes-and-omarchy">Themes</a> ·
+  <a href="#blood-vs-rust">Blood vs. Rust</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
 
-Minimal, lightweight Markdown notepad rewritten in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`) using `pkg/md`, `pkg/toml`, and a zero-Vulkan Wayland `wl_shm` + FreeType2 CPU host (`native/wl_shm_host.c`).
+![Marklight in Preview with the Perseids theme. The active line shows its Markdown while the rest of the note stays formatted.](assets/preview.png)
 
-## Features
+## Writing in Marklight
 
-- Collapsible recent files sidebar sorted by modification time.
-- Archive ("settled") flow backed by config metadata without moving files on disk.
-- Switchable `Raw`, `Preview` (Obsidian-style live preview), and `Read` modes per tab.
-- Virtualized O(visible lines) editor with single-pass O(N) `DecorCache` for instant opening and scrolling of 256 KiB+ notes.
-- Base16 YAML themes (8 built-in schemes plus drop-in files in `~/.config/marklight/themes/`), WCAG contrast remediation, and read-only Omarchy desktop theme adaptation (Quattro `.lua` and Classic `.conf`).
-- Configurable base folder (default `~/Documents/Marklight`).
-- Multi-tab editing with transient blank drafts, 500 ms idle autosave, atomic file writes, rename/collision validation, and keyboard shortcuts.
-- Headless E2E test coverage across all modules (`134` tests, including `17` UI tests covering 256 KiB virtualization).
+Notes are plain `.md` files in `~/Documents/Marklight` by default. Marklight saves changes atomically after 500 ms of inactivity. Empty drafts stay off disk, and archiving a note never moves the file.
 
-## Requirements
+Press `Ctrl+E` to switch modes in the current tab. **Preview** reveals Markdown on the line you're editing. **Raw** shows all the syntax. **Read** locks the text. Click a checkbox to toggle it, or press `Enter` while editing a checklist to start the next item.
 
-- Blood toolchain `0.0.21` (`~/.blood/bin/blood`)
-- Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`)
-- Zero compile-time desktop `-dev` headers and zero GPU/Vulkan/wgpu dependencies. On Linux Wayland desktops, `libwayland-client.so.0`, `libxkbcommon.so.0`, and `libfreetype.so.6` are loaded dynamically via `dlopen` only when opening a window; without an active Wayland display, launching the GUI exits cleanly with code `2`.
+<details>
+<summary><strong>Compare Raw and Read side by side</strong></summary>
 
-## Build and test
+<p>
+  <img src="assets/raw.png" width="49%" alt="Raw: Markdown source in Tokyo Night Dark">
+  <img src="assets/read.png" width="49%" alt="Read: the same note in Catppuccin Latte, with the sidebar hidden">
+</p>
 
-```bash
+Compare all six heading levels, inline styles, links and block quotes. The same note also shows list markers, checkboxes, a divider and fenced code. Tables and image references stay visible as Markdown.
+
+</details>
+
+<details>
+<summary><strong>Keyboard shortcuts</strong></summary>
+
+| Action | Shortcut |
+| --- | --- |
+| New note / close tab | `Ctrl+N` / `Ctrl+W` |
+| Save now / rename | `Ctrl+S` / `F2` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Jump to a tab | `Ctrl+1` through `Ctrl+9` |
+| Cycle Raw, Preview and Read | `Ctrl+E` |
+| Toggle sidebar | `Ctrl+B` |
+| Archive or restore | `Ctrl+Shift+A` |
+| Open settings / dismiss a dialog or message | `Ctrl+,` / `Esc` |
+
+</details>
+
+## Themes and Omarchy
+
+![One Marklight window cut diagonally across five Omarchy palettes: Jade Horse, Nord, Rosé Pine, Gruvbox and Ethereal, from left to right.](assets/omarchy.png)
+
+**Follow your desktop.** Select [Omarchy](https://omarchy.org/) in Settings (`Ctrl+,`). Marklight reads the palette and Hyprland styling on Quattro and Classic without changing your desktop config. Use **Reload themes** after switching desktop themes, or select another palette to opt out.
+
+**Customize the full palette.** Choose one of eight built-in themes or edit all 16 Base16 colors, from the sidebar and editor backgrounds to headings, code and checkboxes. Marklight adjusts low-contrast text for readability.
+
+To try the theme in the first screenshot, save [perseids.yaml](assets/perseids.yaml) in `~/.config/marklight/themes/`, then choose **Reload themes → Perseids**.
+<details>
+<summary><strong>See the theme picker with Omarchy selected</strong></summary>
+
+<p align="center">
+  <img src="assets/settings.png" width="560" alt="Settings with all eight built-in palettes and Omarchy · Jade Horse selected">
+</p>
+
+You can also change the notes folder and default editing mode here.
+
+</details>
+
+## Blood vs. Rust
+
+With a 256 KiB note in Preview, the Blood version opened its window in **121 ms** and used **12.53 MiB** of private memory. The [Rust version](https://github.com/GuilhermeFaga/marklight/tree/rust) took **2.13 s** and used **106.28 MiB**.
+
+[![Desktop benchmark: Blood reduced binary size by 94.8%, idle private memory by 87%, idle threads by 91.7%, startup time by 94.3%, Preview private memory by 88.2% and Preview CPU by 96.6%.](assets/desktop.svg)](docs/benchmarks.md)
+
+These results compare two versions of Marklight, not the languages in isolation. The desktop test measured three launches per profile on Hyprland at 1.8× scale, sampling memory and CPU after six seconds. **Rust was faster** in the separate headless Markdown and theme tests. [Full results and methodology →](docs/benchmarks.md)
+
+## Build from source
+
+For a prebuilt x86-64 AppImage or standalone binary, see [Releases](https://github.com/GuilhermeFaga/marklight/releases/latest). Make the download executable with `chmod +x` before running it.
+
+To build locally, install [Blood 0.0.21](https://github.com/anomalyco/blood) and Clang 16+ (`clang` on `PATH` or set `BLOOD_CC`). From the repository root:
+
+```sh
 blood pkg lock
 blood check
-blood test src/domain_tests.blood src/markdown_tests.blood src/storage_tests.blood src/themes_tests.blood src/app_tests.blood src/ui_tests.blood
+blood test src/*_tests.blood
 blood build --release --opt 3 --lto thin -o marklight
-./marklight --version
+./marklight
 ```
 
-## Live desktop GUI benchmark (Wayland / Hyprland HiDPI 1.8x)
+Marklight draws visible lines on the CPU using [Wayland shared memory and FreeType](native/wl_shm_host.c). The GUI loads `libwayland-client.so.0`, `libxkbcommon.so.0` and `libfreetype.so.6` at runtime. No Vulkan driver or desktop development headers are required. Without a Wayland display, the GUI exits with code `2`; `./marklight --version` and the tests still work.
 
-Measured on `omarchy-faga` (Intel Core Ultra 5 125H, 15 GiB RAM, 2880x1800 OLED @ `scale = 1.8`, Hyprland 0.57.2 / Wayland), 3 launches per profile (`t=6s`, isolated `XDG_CONFIG_HOME`), comparing installed Rust `marklight` (26.69 MiB, Rune CPU-first) vs Blood `wl_shm` HiDPI 1.8x (`1368x1692` physical buffer via `wp_fractional_scale_v1` + `wp_viewporter`, 1.39 MiB):
-
-| Profile / Metric | Rust (`marklight`) | Blood `wl_shm` 1.8x (`marklight-blood`) | Ratio |
-|---|---:|---:|---:|
-| Installed GUI binary | 26.69 MiB | **1.39 MiB** (1,458,600 B) | **19.2x smaller** |
-| Release build (cold / warm) | 172.0 s (cached deps) | **10.27 s / 0.30 s** | **16.7x faster** |
-| Idle USS (private RAM) | 26.82 MiB (26.43–26.98) | **3.48 MiB** (3.45–3.52) | **7.7x less** |
-| Idle PSS / RSS | 30.05 / 38.58 MiB | **8.22 / 18.94 MiB** | **3.7x / 2.0x less** |
-| Idle Threads / CPU@6s | 12 / 6.4% | **1 / 1.3%** | **12x fewer threads** |
-| 256 KiB Preview USS | 106.28 MiB (106.28–106.46) | **12.53 MiB** (12.52–12.63) | **8.5x less** |
-| 256 KiB Preview PSS / RSS | 110.25 / 119.88 MiB | **17.28 / 28.07 MiB** | **6.4x / 4.3x less** |
-| 256 KiB Time-to-map | 2,128.3 ms (2,086.5–2,715.9) | **120.9 ms** (119.8–124.8) | **17.6x faster** |
-| 256 KiB CPU@6s | 82.5% | **2.8%** | **29x less CPU** |
-
-Idle/Preview RSS includes the 9.04 MiB physical `1368x1692` ARGB8888 `wl_shm` surface shared with Hyprland (`Shared_Dirty`); zero `wgpu`, `LLVM`, `gallium`, or `vulkan` mappings appear in `/proc/<pid>/smaps`.
-
-## Shortcuts
-
-- `Ctrl+N` new note, `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle tabs, `Ctrl+1..9` jump to tab.
-- `Ctrl+B` toggle sidebar, `Ctrl+E` cycle mode (`Raw` / `Preview` / `Read`), `Ctrl+Shift+A` archive or restore active note.
-- `Ctrl+S` save now (autosaves after 500 ms idle), `F2` rename note, `Ctrl+,` settings, `Esc` dismiss overlay or toast.
-
-## Benchmark vs Rust (`rust` @ `20efae8`)
-
-Measured on Linux x86_64 (4 cores, Ubuntu 24.04.5 LTS), `rustc 1.99.1` (`opt-level = 3`, `lto = "thin"`, `strip = "debuginfo"`) vs `blood 0.0.21` (`--release --opt 3 --lto thin`), 5 interleaved alternating runs per workload (`errors = 0` on every run):
-
-| Metric / Workload | Rust (`rust`) | Blood (`main`) | Ratio (Rust / Blood) | Limiter |
-|---|---:|---:|---:|---|
-| Full app release binary | 64.8 MiB (67,934,016 B) | 2.46 MiB (2,574,720 B) | **26.4x smaller** | static deps (`rune`/`wgpu` vs `pkg/ui`) |
-| Release build time | 172.0 s (cached deps) | 23.38 s cold / 0.78 s warm | **7.4x faster cold** | compiler + LTO |
-| `md_live` (50 iters, 256 KiB doc) | 500.2 ms (432.6–525.1) | 1014.0 ms (992.7–1042.8) | 0.49x (Rust 2.03x) | 1-core CPU (99–100%), Blood RSS 12.1 vs 14.2 MB |
-| `md_ops` (50 iters, 521 ops/iter) | 17036.5 ms (16551–18073) | 28139.4 ms (26985–28764) | 0.61x (Rust 1.65x) | 1-core CPU (99%) |
-| `themes` (50 iters, 40 themes + Omarchy) | 38.3 ms (35.8–42.4) | 68.2 ms (64.8–72.9) | 0.56x (Rust 1.78x) | 1-core CPU (95–98%); 1.36 ms/startup |
-| `storage` (5 iters, 500 notes + atomic writes) | 166.6 ms (139.9–200.5) | 188.6 ms (149.9–203.2) | 0.88x (overlap) | ext4 `fsync` + `rename` I/O wait (25–26% CPU) |
-| `app_e2e` (5 iters, 500 commands + poll) | 1600.3 ms (1505.4–2062.4) | 1689.3 ms (1510.5–2936.9) | 0.95x (overlap) | ext4 `fsync` + temp workspace I/O (28–29% CPU) |
-
-Checksums match bit-for-bit on `md_ops` (`000000000090b744`), `themes` (`000000000074c336`), `storage` (`00000000007bb588`), and `app_e2e` (`0000000000006365`). On `md_live`, every count except `line_fills` matches identically (`spans=33844`, `strikes=470`, `conceal=11746`, `replacements=6110`, `links=2350`, `images=940`); Blood records per-line fills (`7050`) while Rust records block-level ranges (`940`).
-
-Reproduce with:
-
-```bash
-RUNS=5 bash bench/run_bench.sh
-```
-
-## Packaging notes
-
-- Linux AppImage: `scripts/build-appimage.sh` builds the Blood release binary (`blood build --release --opt 3 --lto thin`) and packages it into `dist/Marklight-0.5.0-<arch>.AppImage`.
-- Windows release workflow and signing: `.github/workflows/windows-release.yml`, `scripts/build-windows.ps1`, and `docs/windows-signing-and-av.md` still target the original Rust/Cargo release pipeline and were left untouched pending Windows Blood `0.x` CI adaptation.
+Run [`scripts/build-appimage.sh`](scripts/build-appimage.sh) to package the Linux build in `dist/`. The [Windows signing workflow](docs/windows-signing-and-av.md) still targets Rust, not the Blood build.

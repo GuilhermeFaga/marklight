@@ -1,0 +1,20 @@
+system: base16
+name: Perseids
+author: Marklight
+palette:
+  base00: '191A23' # Editor
+  base01: '13141C' # Sidebar and code blocks
+  base02: '30364C' # Selections
+  base03: '505779'
+  base04: '939BB8'
+  base05: 'D5DCF0' # Body text
+  base06: 'F5F6FF'
+  base07: 'FFFFFF'
+  base08: 'FF8D9B'
+  base09: 'FFB997'
+  base0A: 'FFE1A4' # Headings
+  base0B: 'B6E6A6' # Code
+  base0C: '81CDDE'
+  base0D: 'DC1F3A' # Blood accent
+  base0E: 'CAB3FF'
+  base0F: 'EFAFD1'
