@@ -14,6 +14,7 @@
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1491,6 +1492,10 @@ static void source_send(void *data, struct wl_data_source *source, const char *m
                         int32_t fd) {
     (void)source;
     MlHost *h = (MlHost *)data;
+    if (fd < 0) return;
+    (void)signal(SIGPIPE, SIG_IGN);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     const char *p = h && h->clip_data ? (const char *)h->clip_data : "";
     size_t left = h ? h->clip_len : 0u;
     int text_mime = mime_type && (strcmp(mime_type, "text/plain;charset=utf-8") == 0 ||
@@ -1498,7 +1503,8 @@ static void source_send(void *data, struct wl_data_source *source, const char *m
                                   strcmp(mime_type, "UTF8_STRING") == 0 ||
                                   strcmp(mime_type, "STRING") == 0);
     if (!text_mime) left = 0u;
-    while (left > 0u && fd >= 0) {
+    int waits = 0;
+    while (left > 0u) {
         ssize_t n = write(fd, p, left);
         if (n > 0) {
             p += n;
@@ -1506,17 +1512,20 @@ static void source_send(void *data, struct wl_data_source *source, const char *m
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == EAGAIN) {
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (waits >= 4) break;
+            waits++;
             struct pollfd pfd;
             pfd.fd = fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
             if (poll(&pfd, 1, 50) <= 0) break;
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
             continue;
         }
         break;
     }
-    if (fd >= 0) close(fd);
+    close(fd);
 }
 
 static void source_cancelled(void *data, struct wl_data_source *source) {
@@ -2529,6 +2538,9 @@ static MlGlyph *glyph_insert(MlHost *h, uint32_t cp, uint32_t size_q, uint8_t fa
 }
 
 static uint32_t storage_alloc(MlHost *h, uint32_t len) {
+    if (h->glyph_count >= ML_GLYPH_CAP) {
+        glyph_clear(h);
+    }
     if (len == 0u) return 0u;
     if (len > ML_GLYPH_ARENA) return UINT32_MAX;
     if (h->arena_used + len > ML_GLYPH_ARENA) {
@@ -2892,10 +2904,14 @@ static void host_cleanup(MlHost *h) {
                 proxy_destroy_req(h, (struct wl_proxy *)h->data_source, DATA_SOURCE_DESTROY);
             if (h->sel_offer)
                 proxy_destroy_req(h, (struct wl_proxy *)h->sel_offer, DATA_OFFER_DESTROY);
-            if (h->data_dev)
-                proxy_destroy_req(h, (struct wl_proxy *)h->data_dev, DATA_DEVICE_RELEASE);
+            if (h->data_dev) {
+                if (h->wl.proxy_get_version((struct wl_proxy *)h->data_dev) >= 2u)
+                    proxy_destroy_req(h, (struct wl_proxy *)h->data_dev, DATA_DEVICE_RELEASE);
+                else
+                    h->wl.proxy_destroy((struct wl_proxy *)h->data_dev);
+            }
             if (h->data_mgr)
-                proxy_destroy_req(h, (struct wl_proxy *)h->data_mgr, 0u /* destroy */);
+                h->wl.proxy_destroy((struct wl_proxy *)h->data_mgr);
             if (h->frac)
                 proxy_destroy_req(h, (struct wl_proxy *)h->frac, FRAC_DESTROY);
             if (h->frac_mgr)
@@ -3286,10 +3302,6 @@ void ml_host_fill_rect(uint64_t host, int32_t x, int32_t y, int32_t w, int32_t h
     }
     uint32_t fa = fill_argb >> 24;
     uint32_t ba = border_argb >> 24;
-    if (fa == 0u && ba > 0u) {
-        fill_rounded_sdf(h, x0, y0, x1, y1, r, border_argb);
-        return;
-    }
     MlRect clip = clip_current(h);
     if (clip.w <= 0 || clip.h <= 0) return;
     int32_t bx0 = (int32_t)floor(x0) - 1;

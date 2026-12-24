@@ -1692,6 +1692,39 @@ priv fn measure_row_range(host: u64, cache: DecorCache, c: marklight.domain.Them
     total
 }
 
+// Hit-test a local x offset within a visual row using each styled chunk's real face and size.
+priv fn hit_disp_in_row(host: u64, cache: DecorCache, c: marklight.domain.ThemeColors, row: VisualRow, local_x: i32) -> u64 needs { MlHost } {
+    if local_x <= 0 || row.disp_end <= row.content_start {
+        return row.content_start
+    }
+    let bounds: Vec<u64> = []
+    collect_row_bounds(cache, row, mut bounds)
+    let cur_x: i32 = 0
+    let i: u64 = 0
+    while i + 1u64 < bounds.len() {
+        let a = bounds[i]
+        let b = bounds[i + 1u64]
+        i += 1u64
+        if b <= row.content_start { continue }
+        if a >= row.disp_end { break }
+        let sa = if a < row.content_start { row.content_start } else { a }
+        let sb = if b > row.disp_end { row.disp_end } else { b }
+        if sb <= sa { continue }
+        let st = resolve_row_style(cache, c, row.logical_line, sa, row.font_size)
+        let chunk = cache.disp[sa..sb].clone()
+        let cw = measure_text(host, chunk.clone(), st.sz, st.face)
+        if local_x <= cur_x + cw {
+            let off = hit_char(host, chunk.clone(), st.sz, st.face, local_x - cur_x)
+            if off > chunk.len() {
+                off = chunk.len()
+            }
+            return sa + chunk.floor_char_boundary(off)
+        }
+        cur_x += cw
+    }
+    row.disp_end
+}
+
 // Find visual row index containing display byte (prefer earlier row at wrap boundary).
 priv fn row_index_for_disp(cache: DecorCache, disp_byte: u64) -> u64 {
     let n = cache.rows.len()
@@ -3089,16 +3122,7 @@ priv fn apply_raw_vertical(mut session: UiSession, mut state: marklight.domain.A
     }
     let trow = cache.rows[target_i.to_u64()]
     let local_x = gx - trow.content_x_offset
-    let slice = cache.disp[trow.content_start..trow.disp_end].clone()
-    let off = 0u64
-    if local_x > 0 && !slice.is_empty() {
-        off = hit_char(host, slice.clone(), trow.font_size, FACE_REGULAR, local_x)
-        if off > slice.len() {
-            off = slice.len()
-        }
-        off = slice.floor_char_boundary(off)
-    }
-    let disp_byte = trow.content_start + off
+    let disp_byte = hit_disp_in_row(host, cache, c, trow, local_x)
     let caret = display_to_model(cache.segs.clone(), text.clone(), disp_byte)
     if shift {
         state.tabs[i].buffer.set_selection(cursor_start, caret)
@@ -3377,16 +3401,7 @@ priv fn editor_model_at_point(mut session: UiSession, mut state: marklight.domai
     }
     let row = cache.rows[ri]
     let local_x = x - lay.ed_x - lay.ed_pad_x - row.content_x_offset
-    let slice = cache.disp[row.content_start..row.disp_end].clone()
-    let off = 0u64
-    if local_x > 0 && !slice.is_empty() {
-        off = hit_char(host, slice.clone(), row.font_size, FACE_REGULAR, local_x)
-        if off > slice.len() {
-            off = slice.len()
-        }
-        off = slice.floor_char_boundary(off)
-    }
-    let dispb = row.content_start + off
+    let dispb = hit_disp_in_row(host, cache, state.theme_colors, row, local_x)
     .Some(display_to_model(cache.segs.clone(), state.tabs[i].buffer.text.clone(), dispb))
 }
 
