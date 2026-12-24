@@ -1975,7 +1975,7 @@ static void kbd_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
     uint32_t mods = current_mods(h);
 
     int32_t named = named_key_code(sym);
-    if (named == 0) named = evdev_named_key_code(key);
+    if (named == 0 && (sym == 0u || sym == 0xffffffu)) named = evdev_named_key_code(key);
     if (named != 0) {
         push_event(h, 7u, mods, named, 0);
         repeat_start(h, key, 7u, mods, named);
@@ -3574,7 +3574,6 @@ int32_t ml_host_draw_text(uint64_t host, int32_t x, int32_t y, const uint8_t *ut
 
     double em_px = (double)size_q / 64.0;
     int32_t cap_px = face_cap_height_px(h, size_q, (uint8_t)face, use_ft);
-    (void)use_ft;
     double baseline_f = (double)y * s + 0.5 * (em_px + (double)cap_px);
     int32_t baseline = (int32_t)lround(baseline_f);
     int64_t pen_fx = (int64_t)lround((double)x * s * 64.0);

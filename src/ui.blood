@@ -1747,7 +1747,13 @@ priv fn row_index_for_disp(cache: DecorCache, disp_byte: u64) -> u64 {
             hi = mid
         }
     }
-    if lo >= n { n - 1u64 } else { lo }
+    let idx = if lo >= n { n - 1u64 } else { lo }
+    if idx + 1u64 < n
+        && cache.rows[idx + 1u64].logical_line == cache.rows[idx].logical_line
+        && cache.rows[idx + 1u64].disp_start == disp_byte {
+        return idx + 1u64
+    }
+    idx
 }
 
 priv fn first_visible_row(cache: DecorCache, scroll_y: i32, pad_y: i32) -> u64 {
@@ -3512,7 +3518,7 @@ priv fn sync_focus(mut session: UiSession, state: marklight.domain.AppState) {
         } else {
             session.layout.focus = FOCUS_NONE
         }
-    } else if f == FOCUS_NONE && editor_accepts_input(state) {
+    } else if f == FOCUS_NONE && (active_tab_index(state) is .Some(_)) {
         session.layout.focus = FOCUS_EDITOR
     }
 }
@@ -4235,6 +4241,9 @@ priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState,
     }
     let .Some(i) = idx else { return false }
     let accepts = editor_accepts_input(state)
+    if session.layout.focus == FOCUS_NONE {
+        session.layout.focus = FOCUS_EDITOR
+    }
     if session.layout.focus == FOCUS_EDITOR {
         if !accepts {
             if code == KEY_LEFT || code == KEY_RIGHT {
