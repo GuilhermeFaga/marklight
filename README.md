@@ -31,21 +31,23 @@ blood build --release --opt 3 --lto thin -o marklight
 ./marklight --version
 ```
 
-## Live desktop GUI benchmark (Wayland / Hyprland)
+## Live desktop GUI benchmark (Wayland / Hyprland HiDPI 1.8x)
 
-Measured on `omarchy-faga` (Intel Core Ultra 5 125H, 15 GiB RAM, Hyprland 0.57.2 / Wayland), 3 alternating launches per profile (`t=6s`, isolated `XDG_CONFIG_HOME`), comparing installed Rust `marklight` (26.69 MiB, Rune CPU-first) vs Blood `wl_shm` (1.30 MiB):
+Measured on `omarchy-faga` (Intel Core Ultra 5 125H, 15 GiB RAM, 2880x1800 OLED @ `scale = 1.8`, Hyprland 0.57.2 / Wayland), 3 launches per profile (`t=6s`, isolated `XDG_CONFIG_HOME`), comparing installed Rust `marklight` (26.69 MiB, Rune CPU-first) vs Blood `wl_shm` HiDPI 1.8x (`1368x1692` physical buffer via `wp_fractional_scale_v1` + `wp_viewporter`, 1.39 MiB):
 
-| Profile / Metric | Rust (`marklight`) | Blood `wl_shm` (`marklight-blood`) | Ratio |
+| Profile / Metric | Rust (`marklight`) | Blood `wl_shm` 1.8x (`marklight-blood`) | Ratio |
 |---|---:|---:|---:|
-| Installed GUI binary | 26.69 MiB | **1.30 MiB** (1,365,400 B) | **20.5x smaller** |
+| Installed GUI binary | 26.69 MiB | **1.39 MiB** (1,458,600 B) | **19.2x smaller** |
 | Release build (cold / warm) | 172.0 s (cached deps) | **10.27 s / 0.30 s** | **16.7x faster** |
-| Idle USS (private RAM) | 26.82 MiB (26.43–26.98) | **3.27 MiB** (3.20–3.27) | **8.2x less** |
-| Idle PSS / RSS | 30.05 / 38.58 MiB | **5.01 / 12.15 MiB** | **6.0x / 3.2x less** |
-| Idle Threads / CPU@6s | 12 / 6.4% | **1 / 0.1%** | **12x fewer threads** |
-| 256 KiB Preview USS | 106.28 MiB (106.28–106.46) | **7.52 MiB** (7.45–7.52) | **14.1x less** |
-| 256 KiB Preview PSS / RSS | 110.25 / 119.88 MiB | **9.30 / 16.57 MiB** | **11.9x / 7.2x less** |
-| 256 KiB Time-to-map | 2,128.3 ms (2,086.5–2,715.9) | **64.7 ms** (64.4–65.0) | **32.9x faster** |
-| 256 KiB CPU@6s | 82.5% | **0.4%** | **~200x less CPU** |
+| Idle USS (private RAM) | 26.82 MiB (26.43–26.98) | **3.48 MiB** (3.45–3.52) | **7.7x less** |
+| Idle PSS / RSS | 30.05 / 38.58 MiB | **8.22 / 18.94 MiB** | **3.7x / 2.0x less** |
+| Idle Threads / CPU@6s | 12 / 6.4% | **1 / 1.3%** | **12x fewer threads** |
+| 256 KiB Preview USS | 106.28 MiB (106.28–106.46) | **12.53 MiB** (12.52–12.63) | **8.5x less** |
+| 256 KiB Preview PSS / RSS | 110.25 / 119.88 MiB | **17.28 / 28.07 MiB** | **6.4x / 4.3x less** |
+| 256 KiB Time-to-map | 2,128.3 ms (2,086.5–2,715.9) | **120.9 ms** (119.8–124.8) | **17.6x faster** |
+| 256 KiB CPU@6s | 82.5% | **2.8%** | **29x less CPU** |
+
+Idle/Preview RSS includes the 9.04 MiB physical `1368x1692` ARGB8888 `wl_shm` surface shared with Hyprland (`Shared_Dirty`); zero `wgpu`, `LLVM`, `gallium`, or `vulkan` mappings appear in `/proc/<pid>/smaps`.
 
 ## Shortcuts
 
