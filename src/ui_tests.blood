@@ -48,7 +48,7 @@ priv fn open_session() -> UiSession {
     UiSession.new(1180, 760)
 }
 
-priv fn render(mut s: UiSession, state: marklight.domain.AppState) {
+priv fn render(mut s: UiSession, state: marklight.domain.AppState) needs { MlHost } {
     render_frame(mut s, state, 1180, 760)
 }
 
@@ -153,13 +153,13 @@ priv fn hit_exists_op(s: UiSession, op: u8) -> bool {
     }
 }
 
-priv fn click_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) needs { std.sys.Env, std.sys.Fs } {
+priv fn click_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) needs { std.sys.Env, std.sys.Fs, MlHost } {
     let ev = UiEvent { kind: EV_MOUSE_DOWN, mods: 256u32, a: x, b: y }
     let _ = handle_event(mut s, mut state, ev)
     render(mut s, state)
 }
 
-priv fn click_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8, num: u64, arg: str) needs { std.sys.Env, std.sys.Fs } {
+priv fn click_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8, num: u64, arg: str) needs { std.sys.Env, std.sys.Fs, MlHost } {
     match hit_center(s, op, num, arg) {
         .Some(pt) => {
             click_at(mut s, mut state, pt.0, pt.1)
@@ -170,7 +170,7 @@ priv fn click_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8,
     }
 }
 
-priv fn click_first_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8) needs { std.sys.Env, std.sys.Fs } {
+priv fn click_first_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8) needs { std.sys.Env, std.sys.Fs, MlHost } {
     match hit_center_any(s, op) {
         .Some(pt) => {
             click_at(mut s, mut state, pt.0, pt.1)
@@ -181,13 +181,13 @@ priv fn click_first_op(mut s: UiSession, mut state: marklight.domain.AppState, o
     }
 }
 
-priv fn send_key(mut s: UiSession, mut state: marklight.domain.AppState, code: i32, mods: u32) needs { std.sys.Env, std.sys.Fs } {
+priv fn send_key(mut s: UiSession, mut state: marklight.domain.AppState, code: i32, mods: u32) needs { std.sys.Env, std.sys.Fs, MlHost } {
     let ev = UiEvent { kind: EV_KEY, mods: mods, a: code, b: 0 }
     let _ = handle_event(mut s, mut state, ev)
     render(mut s, state)
 }
 
-priv fn send_text(mut s: UiSession, mut state: marklight.domain.AppState, text: str) needs { std.sys.Env, std.sys.Fs } {
+priv fn send_text(mut s: UiSession, mut state: marklight.domain.AppState, text: str) needs { std.sys.Env, std.sys.Fs, MlHost } {
     for c in text.chars() {
         let ev = UiEvent { kind: EV_TEXT, mods: 0u32, a: c.to_i32(), b: 0 }
         let _ = handle_event(mut s, mut state, ev)
@@ -195,7 +195,7 @@ priv fn send_text(mut s: UiSession, mut state: marklight.domain.AppState, text: 
     render(mut s, state)
 }
 
-priv fn scroll_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32, dy: i32) needs { std.sys.Env, std.sys.Fs } {
+priv fn scroll_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32, dy: i32) needs { std.sys.Env, std.sys.Fs, MlHost } {
     let mv = UiEvent { kind: EV_MOUSE_MOVE, mods: 0u32, a: x, b: y }
     let _ = handle_event(mut s, mut state, mv)
     let sc = UiEvent { kind: EV_SCROLL, mods: 0u32, a: 0i32, b: dy }
@@ -203,7 +203,7 @@ priv fn scroll_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32
     render(mut s, state)
 }
 
-priv fn tick_once(mut s: UiSession, mut state: marklight.domain.AppState) needs { std.sys.Env, std.sys.Fs } {
+priv fn tick_once(mut s: UiSession, mut state: marklight.domain.AppState) needs { std.sys.Env, std.sys.Fs, MlHost } {
     let changed = tick(mut state)
     if changed {
         render(mut s, state)
@@ -234,7 +234,7 @@ priv fn frame_has_text(s: UiSession, needle: str) -> bool {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: startup renders sidebar, tab bar and empty editor on a temp workspace" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-start")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -262,7 +262,7 @@ test "ui e2e: startup renders sidebar, tab bar and empty editor on a temp worksp
 // ---------------------------------------------------------------------------
 
 test "ui e2e: new note, raw typing and 500ms autosave flush reach disk" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-new")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -305,7 +305,7 @@ test "ui e2e: new note, raw typing and 500ms autosave flush reach disk" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: switching Raw, Preview and Read modes renders each surface" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-modes")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -344,7 +344,7 @@ test "ui e2e: switching Raw, Preview and Read modes renders each surface" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: task checkboxes toggle in Preview and Read and persist" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-task")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -383,7 +383,7 @@ test "ui e2e: task checkboxes toggle in Preview and Read and persist" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: archived note blocks mode change, raw input and checkbox clicks until restored" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-arch-block")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -399,18 +399,15 @@ test "ui e2e: archived note blocks mode change, raw input and checkbox clicks un
         assert state.tabs.len() == 1u64 && state.tabs[0].archived
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
         let original = active_text(state)
-        // Mode change refused.
-        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        // Disabled Raw/Preview buttons emit no hit; Read checkbox emits no hit.
+        assert !hit_exists(s, HIT_SET_MODE, 0u64, "")
+        assert !hit_exists(s, HIT_SET_MODE, 1u64, "")
+        assert hit_exists(s, HIT_SET_MODE, 2u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
+        assert !hit_exists_op(s, HIT_TOGGLE_TASK)
         assert active_text(state) == original
-        match state.status {
-            .Some(m) => assert m.text == "Restore archived note to edit",
-            .None => assert false,
-        }
-        // Read-view checkbox click refused.
-        assert hit_exists_op(s, HIT_TOGGLE_TASK)
-        click_first_op(mut s, mut state, HIT_TOGGLE_TASK)
-        assert active_text(state) == original
+        send_key(mut s, mut state, 101i32, MOD_CTRL)
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Read
         // Raw typing refused while archived.
         send_text(mut s, mut state, "X")
         assert active_text(state) == original
@@ -432,7 +429,7 @@ test "ui e2e: archived note blocks mode change, raw input and checkbox clicks un
 // ---------------------------------------------------------------------------
 
 test "ui e2e: archiving and restoring a note via sidebar filters" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-filter")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -465,7 +462,7 @@ test "ui e2e: archiving and restoring a note via sidebar filters" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: rename dialog edits and renames the file on disk" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-rename")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -497,7 +494,7 @@ test "ui e2e: rename dialog edits and renames the file on disk" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: rename collision shows inline error and Escape cancels" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-rename-err")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -525,7 +522,7 @@ test "ui e2e: rename collision shows inline error and Escape cancels" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: settings switches themes, follows and opts out of Omarchy, and applies geometry" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-themes")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -572,7 +569,7 @@ test "ui e2e: settings switches themes, follows and opts out of Omarchy, and app
 // ---------------------------------------------------------------------------
 
 test "ui e2e: settings switches base folder and persists default mode" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-folder")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -609,7 +606,7 @@ test "ui e2e: settings switches base folder and persists default mode" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: sidebar collapses and expands and tabs cycle and close" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-tabs")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -659,7 +656,7 @@ test "ui e2e: sidebar collapses and expands and tabs cycle and close" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: twenty headless frames across modes keep state and render intact" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-frames")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -700,7 +697,7 @@ test "ui e2e: twenty headless frames across modes keep state and render intact" 
 // ---------------------------------------------------------------------------
 
 test "ui e2e: status toast appears for archive info and invalid theme error, Escape dismisses" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-toast")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -734,7 +731,7 @@ test "ui e2e: status toast appears for archive info and invalid theme error, Esc
 // ---------------------------------------------------------------------------
 
 test "ui e2e: preview and read link buttons dispatch OpenLink" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-links")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -766,7 +763,7 @@ test "ui e2e: preview and read link buttons dispatch OpenLink" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: 256 KiB preview virtualizes visible lines and reuses the decoration cache" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-256k")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -814,7 +811,7 @@ test "ui e2e: 256 KiB preview virtualizes visible lines and reuses the decoratio
 // ---------------------------------------------------------------------------
 
 test "ui e2e: raw and preview editing, task Enter continuation and overlays" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-edit")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -890,7 +887,7 @@ test "ui e2e: raw and preview editing, task Enter continuation and overlays" {
 // ---------------------------------------------------------------------------
 
 test "ui e2e: multi-line link with nested bold keeps bold face and link hits on both lines" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
         let td = std.r#test.TempDir.with_prefix("ml-ui-multiline")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -920,5 +917,426 @@ test "ui e2e: multi-line link with nested bold keeps bold face and link hits on 
             }
         }
         assert link_hits >= 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// New Wave-B UI polish tests (B1-B13)
+// ---------------------------------------------------------------------------
+
+test "ui polish: display-model mapping, click-to-caret and measured caret X on Heading, bold and UTF-8 accents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-map")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let src = "# Heading\n\n**bold** caf\u{e9} \u{e3}\u{e7}\n"
+        seed_note(root, "map.md", src)
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "map.md")
+        assert s.cache.mode == 1u8
+        // Move the caret off the heading line so the live preview conceals `# `.
+        send_key(mut s, mut state, KEY_END, MOD_CTRL)
+        let segs = s.cache.segs.clone()
+        let disp = s.cache.disp.clone()
+        let source = active_text(state)
+        // Replacement mapping for `# ` conceal: model 2 -> display 0.
+        assert model_to_display(segs.clone(), disp.clone(), 2u64) == 0u64
+        assert display_to_model(segs.clone(), source.clone(), 0u64) == 2u64
+        // Heading line end model 9 -> display 7.
+        assert model_to_display(segs.clone(), disp.clone(), 9u64) == 7u64
+        assert display_to_model(segs.clone(), source.clone(), 7u64) == 9u64
+        // Bold delimiter conceal: model bytes for "bold" start at 13 -> display 9.
+        assert model_to_display(segs.clone(), disp.clone(), 13u64) == 9u64
+        assert display_to_model(segs.clone(), source.clone(), 9u64) == 13u64
+        assert model_to_display(segs.clone(), disp.clone(), 17u64) == 13u64
+        // UTF-8 accents never land mid-codepoint.
+        let caf_at: u64 = try { source.find("caf")? } catch { std.NotFound { .. } => 0u64 }
+        let dcaf_at: u64 = try { disp.find("caf")? } catch { std.NotFound { .. } => 0u64 }
+        let ac = caf_at + 4u64
+        let ac_d = dcaf_at + 4u64
+        assert !source.is_char_boundary(ac)
+        assert !disp.is_char_boundary(ac_d)
+        let d_acc = model_to_display(segs.clone(), disp.clone(), ac)
+        assert disp.is_char_boundary(d_acc)
+        assert d_acc == ac_d - 1u64
+        let m_back = display_to_model(segs.clone(), source.clone(), d_acc)
+        assert source.is_char_boundary(m_back)
+        assert m_back == ac - 1u64
+        for m in 0..source.len() {
+            if source.is_char_boundary(m) {
+                let d = model_to_display(segs.clone(), disp.clone(), m)
+                assert disp.is_char_boundary(d) || d == disp.len()
+                let m2 = display_to_model(segs.clone(), source.clone(), d)
+                assert source.is_char_boundary(m2)
+            }
+        }
+        // Click near start of the H1 heading row -> model 2 (after "# ").
+        assert s.cache.rows.len() > 2u64
+        let row0 = s.cache.rows[0]
+        assert row0.font_size > 20.0
+        let lay = s.layout
+        let row_y = lay.ed_content_y + lay.ed_pad_y + row0.y - lay.scroll_y + row0.h / 2
+        let click_x = lay.ed_x + lay.ed_pad_x + row0.content_x_offset + 1
+        assert click_x >= 0 && row_y >= 0
+        click_at(mut s, mut state, click_x, row_y)
+        match active_tab_index(state) {
+            .Some(i) => assert state.tabs[i].buffer.cursor_end == 2u64,
+            .None => assert false,
+        }
+        // Click past end of "Heading" -> model 9 (line end).
+        send_key(mut s, mut state, KEY_END, MOD_CTRL)
+        let hw = measure_text(0u64, "Heading", 26.0f32, FACE_BOLD)
+        click_at(mut s, mut state, lay.ed_x + lay.ed_pad_x + hw + 3, row_y)
+        match active_tab_index(state) {
+            .Some(i) => assert state.tabs[i].buffer.cursor_end == 9u64,
+            .None => assert false,
+        }
+        // Caret is drawn at measured X for the body line with accents.
+        seed_note(root, "accent.md", "caf\u{e9} \u{e3}\u{e7}")
+        marklight.app.dispatch(mut state, marklight.domain.Command.OpenNote("accent.md"))
+        render(mut s, state)
+        assert state.tabs.len() == 2u64
+        send_key(mut s, mut state, KEY_END, MOD_CTRL)
+        let expected = s.layout.ed_x + s.layout.ed_pad_x + measure_text(0u64, "caf\u{e9} \u{e3}\u{e7}", 15.5f32, FACE_REGULAR)
+        let accent_argb = argb_rgb(state.theme_colors.accent)
+        let found_caret = false
+        for op in s.frame.ops {
+            match op {
+                .Fill { x, y, w, h, fill, .. } => {
+                    if fill == accent_argb && w == 2 && h >= 12 {
+                        let _ = y
+                        assert x >= expected - 1 && x <= expected + 1
+                        found_caret = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert found_caret
+        // Raw mode identity mapping clamps to UTF-8 boundary.
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        assert s.cache.segs.is_empty()
+        let raw = active_text(state)
+        assert model_to_display(s.cache.segs.clone(), raw.clone(), 3u64) == 3u64
+        assert display_to_model(s.cache.segs.clone(), raw.clone(), 4u64) == 3u64
+    }
+}
+
+test "ui polish: soft word wrapping and dynamic heading row heights" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-wrap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let line: str = ""
+        let k: u64 = 0u64
+        while k < 36u64 {
+            line.push("word ")
+            k += 1u64
+        }
+        assert line.len == 180u64
+        seed_note(root, "wrap.md", "# Heading\n\n${line}\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "wrap.md")
+        assert s.cache.mode == 1u8
+        let h1_row = s.cache.rows[0]
+        assert h1_row.font_size > 20.0f32
+        assert h1_row.h >= 38
+        let body_h = 0i32
+        let body_rows: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.cache.rows.len() {
+            let r = s.cache.rows[i]
+            if r.logical_line == 2u64 {
+                body_rows += 1u64
+                body_h = r.h
+                assert r.h < h1_row.h
+                if r.disp_end > r.content_start {
+                    let seg = s.cache.disp[r.content_start..r.disp_end].clone()
+                    let w = measure_text(0u64, seg, 15.5f32, FACE_REGULAR)
+                    let max_w = s.layout.ed_w - 2 * 36
+                    assert w <= max_w + 2
+                }
+            }
+            i += 1u64
+        }
+        assert body_rows >= 2u64
+        assert body_h >= 22 && body_h <= 28
+        // Unbroken long token also wraps via hit_char fallback.
+        let token: str = ""
+        let j: u64 = 0u64
+        while j < 140u64 {
+            token.push("x")
+            j += 1u64
+        }
+        seed_note(root, "token.md", token.clone())
+        marklight.app.dispatch(mut state, marklight.domain.Command.OpenNote("token.md"))
+        render(mut s, state)
+        let token_rows: u64 = 0u64
+        let t: u64 = 0u64
+        while t < s.cache.rows.len() {
+            if s.cache.rows[t].logical_line == 0u64 {
+                token_rows += 1u64
+            }
+            t += 1u64
+        }
+        assert token_rows >= 2u64
+    }
+}
+
+test "ui polish: chrome and preview emit vector icons/fills/lines and zero Unicode marker text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-icons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "rich.md", "# Title\n\n- [ ] task one\n- [x] done two\n- bullet item\n\n> quoted\n\n---\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "rich.md")
+        let saw_plus = false
+        let saw_toggle = false
+        let saw_settings = false
+        let saw_bullet = false
+        let saw_check = false
+        let saw_box = false
+        let saw_rule = false
+        let saw_quote_bar = false
+        for op in s.frame.ops {
+            match op {
+                .Text { text, .. } => {
+                    assert !text.contains("\u{2610}") && !text.contains("\u{2611}")
+                    assert !text.contains("\u{25c0}") && !text.contains("\u{25b6}")
+                    assert !text.contains("\u{2502}") && !text.contains("\u{2500}")
+                    assert !text.contains("\u{2022}") && !text.contains("\u{00d7}") && !text.contains("\u{2713}")
+                }
+                .Icon { icon_id, .. } => {
+                    if icon_id == ICON_PLUS { saw_plus = true }
+                    if icon_id == ICON_SIDEBAR_LEFT { saw_toggle = true }
+                    if icon_id == ICON_SETTINGS { saw_settings = true }
+                    if icon_id == ICON_BULLET { saw_bullet = true }
+                    if icon_id == ICON_CHECK { saw_check = true }
+                }
+                .Fill { w, h, radius, .. } => {
+                    if w == 18 && h == 18 && radius == 4 { saw_box = true }
+                    if w == s.layout.ed_w - 72 && h == 1 { saw_rule = true }
+                    if w == 3 { saw_quote_bar = true }
+                }
+                _ => {}
+            }
+        }
+        assert saw_plus && saw_toggle && saw_settings
+        assert saw_bullet && saw_check && saw_box && saw_rule && saw_quote_bar
+    }
+}
+
+test "ui polish: clip-aware hits keep offscreen sidebar and theme rows out, footer stays clickable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-clip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let i: u64 = 0u64
+        while i < 26u64 {
+            let name = "note${i}.md"
+            seed_note(root, name, "body ${i}")
+            i += 1u64
+        }
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        let list_bottom = s.layout.side_list_y + s.layout.side_list_h
+        let count = 0u64
+        for h in s.frame.hits {
+            if h.op == HIT_OPEN_NOTE {
+                count += 1u64
+                assert h.y >= s.layout.side_list_y
+                assert h.y + h.h <= list_bottom
+            }
+        }
+        assert count <= 19u64
+        // Click on the footer row must toggle Settings, not open an invisible note.
+        click_at(mut s, mut state, 120, 760 - 22)
+        assert state.overlay is marklight.domain.Overlay.Settings
+        // Close overlay, then test theme list clipping at a short window height.
+        click_op(mut s, mut state, HIT_CANCEL_OVERLAY, 0u64, "")
+        click_op(mut s, mut state, HIT_TOGGLE_SETTINGS, 0u64, "")
+        render_frame(mut s, state, 1180, 400)
+        let tcount = 0u64
+        for h in s.frame.hits {
+            if h.op == HIT_SELECT_THEME {
+                tcount += 1u64
+                assert h.y >= s.layout.theme_y
+                assert h.y + h.h <= s.layout.theme_y + s.layout.theme_h
+            }
+        }
+        assert tcount > 0u64
+        assert tcount < state.themes.len()
+    }
+}
+
+test "ui polish: autofocus, drag selection, redo, select-all, tab insert, middle-click and overlay inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-polish")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "a.md", "hello world\n")
+        seed_note(root, "b.md", "second")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        // Open note focuses editor automatically.
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "a.md")
+        assert s.layout.focus == FOCUS_EDITOR
+        send_text(mut s, mut state, "Z")
+        assert active_text(state) == "Zhello world\n"
+        send_key(mut s, mut state, 122i32, MOD_CTRL)
+        assert active_text(state) == "hello world\n"
+        send_key(mut s, mut state, 122i32, MOD_CTRL | MOD_SHIFT)
+        assert active_text(state) == "Zhello world\n"
+        send_key(mut s, mut state, 122i32, MOD_CTRL)
+        assert active_text(state) == "hello world\n"
+        send_key(mut s, mut state, 121i32, MOD_CTRL)
+        assert active_text(state) == "Zhello world\n"
+        // Ctrl+A selects all, typing replaces.
+        send_key(mut s, mut state, 97i32, MOD_CTRL)
+        match active_tab_index(state) {
+            .Some(i) => {
+                assert state.tabs[i].buffer.cursor_start == 0u64
+                assert state.tabs[i].buffer.cursor_end == active_text(state).len()
+            }
+            .None => assert false,
+        }
+        send_text(mut s, mut state, "hello world")
+        assert active_text(state) == "hello world"
+        // Tab inserts two spaces.
+        send_key(mut s, mut state, KEY_END, 0u32)
+        send_key(mut s, mut state, KEY_ENTER, 0u32)
+        send_key(mut s, mut state, KEY_TAB, 0u32)
+        assert active_text(state) == "hello world\n  "
+        // Drag selection renders selection_bg on the first line.
+        let lay = s.layout
+        let row = s.cache.rows[0]
+        let ry = lay.ed_content_y + lay.ed_pad_y + row.y - lay.scroll_y + row.h / 2
+        let x0 = lay.ed_x + lay.ed_pad_x + 1
+        let x1 = lay.ed_x + lay.ed_pad_x + measure_text(0u64, "hello", 15.5f32, FACE_REGULAR) + 2
+        let down = UiEvent { kind: EV_MOUSE_DOWN, mods: 256u32, a: x0, b: ry }
+        let _ = handle_event(mut s, mut state, down)
+        assert s.layout.dragging_editor
+        let mv = UiEvent { kind: EV_MOUSE_MOVE, mods: 0u32, a: x1, b: ry }
+        let _ = handle_event(mut s, mut state, mv)
+        let up = UiEvent { kind: EV_MOUSE_UP, mods: 256u32, a: x1, b: ry }
+        let _ = handle_event(mut s, mut state, up)
+        assert !s.layout.dragging_editor
+        render(mut s, state)
+        match active_tab_index(state) {
+            .Some(i) => {
+                let r = state.tabs[i].buffer.selection_range()
+                assert r.start == 0u64 && r.end >= 5u64
+            }
+            .None => assert false,
+        }
+        let sel_argb = argb_rgb(state.theme_colors.selection_bg)
+        let saw_sel = false
+        for op in s.frame.ops {
+            match op {
+                .Fill { fill, w, h, .. } => {
+                    if fill == sel_argb && w > 10 && h > 10 { saw_sel = true }
+                }
+                _ => {}
+            }
+        }
+        assert saw_sel
+        // Open b so there are two tabs, then middle-click on tab b closes it.
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "b.md")
+        assert state.tabs.len() == 2u64
+        assert active_id(state) == "b.md"
+        match hit_center(s, HIT_SELECT_TAB, 0u64, "b.md") {
+            .Some(pt) => {
+                let mc = UiEvent { kind: EV_MOUSE_DOWN, mods: 512u32, a: pt.0, b: pt.1 }
+                let _ = handle_event(mut s, mut state, mc)
+            }
+            .None => assert false,
+        }
+        render(mut s, state)
+        assert state.tabs.len() == 1u64
+        assert active_id(state) == "a.md"
+
+        // Rename input: Delete, Shift+arrow selection.
+        send_key(mut s, mut state, KEY_F2, 0u32)
+        assert state.overlay is marklight.domain.Overlay.Rename
+        assert state.rename_input.text == "a"
+        send_key(mut s, mut state, KEY_END, 0u32)
+        state.rename_input = marklight.domain.TextBuffer.new("old")
+        send_key(mut s, mut state, KEY_END, 0u32)
+        send_key(mut s, mut state, KEY_LEFT, MOD_SHIFT)
+        assert state.rename_input.selection_range().start == 2u64
+        assert state.rename_input.selection_range().end == 3u64
+        send_key(mut s, mut state, KEY_DELETE, 0u32)
+        assert state.rename_input.text == "ol"
+        send_key(mut s, mut state, KEY_HOME, 0u32)
+        send_key(mut s, mut state, KEY_DELETE, 0u32)
+        assert state.rename_input.text == "l"
+        send_text(mut s, mut state, "ok")
+        assert state.rename_input.text == "okl"
+        send_key(mut s, mut state, KEY_ESCAPE, 0u32)
+        assert state.overlay is marklight.domain.Overlay.None
+
+        // Settings base-dir input: click-to-caret, Ctrl+A, shift selection + Delete.
+        send_key(mut s, mut state, 44i32, MOD_CTRL)
+        assert state.overlay is marklight.domain.Overlay.Settings
+        click_op(mut s, mut state, HIT_FOCUS_INPUT, 0u64, "")
+        send_key(mut s, mut state, 97i32, MOD_CTRL)
+        send_text(mut s, mut state, "abc")
+        assert state.base_dir_input.text == "abc"
+        send_key(mut s, mut state, KEY_HOME, 0u32)
+        send_key(mut s, mut state, KEY_RIGHT, MOD_SHIFT)
+        assert state.base_dir_input.selection_range().start == 0u64
+        assert state.base_dir_input.selection_range().end == 1u64
+        send_key(mut s, mut state, KEY_DELETE, 0u32)
+        assert state.base_dir_input.text == "bc"
+    }
+}
+
+test "ui polish: vertical arrow preserves measured X across UTF-8 accents and Read view supports selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-vertical")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "vert.md", "caf\u{e9} x\nabcdef\nmore\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "vert.md")
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Raw
+        // Put the caret right after the UTF-8 "caf" prefix on line 0.
+        state.tabs[0].buffer.set_selection(3u64, 3u64)
+        render(mut s, state)
+        let gx = measure_text(0u64, "caf", 14.0f32, FACE_REGULAR)
+        let want_off = hit_char(0u64, "abcdef", 14.0f32, FACE_REGULAR, gx)
+        send_key(mut s, mut state, KEY_DOWN, 0u32)
+        let line1_start: u64 = 8u64
+        assert state.tabs[0].buffer.cursor_end == line1_start + want_off
+        // A second Down keeps the same goal column on line 2.
+        send_key(mut s, mut state, KEY_DOWN, 0u32)
+        let line2_start: u64 = 15u64
+        let want2 = hit_char(0u64, "more", 14.0f32, FACE_REGULAR, gx)
+        assert state.tabs[0].buffer.cursor_end == line2_start + want2
+        // Read view (non-archived) is focusable/selectable for copy.
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Read
+        assert hit_exists(s, HIT_FOCUS_EDITOR, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_key(mut s, mut state, 97i32, MOD_CTRL)
+        assert state.tabs[0].buffer.cursor_start == 0u64
+        assert state.tabs[0].buffer.cursor_end == active_text(state).len()
+        // Typing is still refused in Read mode.
+        let before = active_text(state)
+        send_text(mut s, mut state, "Z")
+        assert active_text(state) == before
+        send_key(mut s, mut state, 99i32, MOD_CTRL)
     }
 }

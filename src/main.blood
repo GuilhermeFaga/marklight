@@ -3,6 +3,19 @@ namespace marklight
 
 pub const VERSION_LINE: str = "marklight 0.4.1 (blood)"
 
+priv fn last_slash(path: str) -> i64 {
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    let n = path.len()
+    while i < n {
+        if path.byte(i) == 47u8 {
+            idx = i.to_i64()
+        }
+        i += 1u64
+    }
+    idx
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, marklight.ui.MlHost } {
         let args = std.os.args()
@@ -31,7 +44,35 @@ pub fn main() -> u8 {
             if ok { return 0u8 }
             return 1u8
         }
+        let file_arg: Option<str> = .None
+        for arg in args {
+            if !arg.starts_with("-") && file_arg is .None {
+                file_arg = .Some(arg.clone())
+            }
+        }
         let state = marklight.app.initial_state()
+        if file_arg is .Some(_) {
+            let .Some(raw) = file_arg else { return 1u8 }
+            let path = marklight.storage.expand_tilde(raw.clone())
+            let exists: bool = try {
+                std.sys.Fs.exists(path.clone())?
+            } catch {
+                _ => false
+            }
+            if path.ends_with(".md") && exists {
+                let slash = last_slash(path.clone())
+                let parent: str = if slash < 0i64 {
+                    ".".clone()
+                } else if slash == 0i64 {
+                    "/".clone()
+                } else {
+                    path[0..slash.to_u64()].clone()
+                }
+                let fname = path[(slash + 1i64).to_u64()..path.len()].clone()
+                marklight.app.dispatch(mut state, marklight.domain.Command.ApplyBaseDir(parent))
+                marklight.app.dispatch(mut state, marklight.domain.Command.OpenNote(fname))
+            }
+        }
         marklight.ui.run_desktop(move state)
     }
 }

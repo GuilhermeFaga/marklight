@@ -31,6 +31,13 @@ pub extern service MlHost {
     priv fn ml_host_fill_rect(host: u64, x: i32, y: i32, w: i32, h: i32, fill_argb: u32, border_argb: u32, border_w: i32, radius: i32) = "ml_host_fill_rect"
     priv fn ml_host_draw_text(host: u64, x: i32, y: i32, utf8: [u8], size_px: f32, face: u32, fg_argb: u32) -> i32 = "ml_host_draw_text"
     priv fn ml_host_measure_text(host: u64, utf8: [u8], size_px: f32, face: u32) -> i32 = "ml_host_measure_text"
+    priv fn ml_host_scale120(host: u64) -> u32 = "ml_host_scale120"
+    priv fn ml_host_hit_char(host: u64, utf8: [u8], size_px: f32, face: u32, target_x: i32) -> i32 = "ml_host_hit_char"
+    priv fn ml_host_draw_line(host: u64, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, argb: u32) = "ml_host_draw_line"
+    priv fn ml_host_draw_icon(host: u64, icon_id: u32, x: i32, y: i32, size: i32, argb: u32) = "ml_host_draw_icon"
+    priv fn ml_host_set_cursor(host: u64, shape: u32) = "ml_host_set_cursor"
+    priv fn ml_host_clipboard_set(host: u64, utf8: [u8], len: u64) = "ml_host_clipboard_set"
+    priv fn ml_host_clipboard_get(host: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "ml_host_clipboard_get"
     priv fn ml_host_present(host: u64) -> i32 = "ml_host_present"
 }
 
@@ -43,6 +50,30 @@ pub const EV_MOUSE_MOVE: u32 = 5u32
 pub const EV_SCROLL: u32 = 6u32
 pub const EV_KEY: u32 = 7u32
 pub const EV_TEXT: u32 = 8u32
+pub const EV_MOUSE_LEAVE: u32 = 9u32
+
+// Vector icon IDs (`ml_host_draw_icon`).
+pub const ICON_PLUS: u32 = 1u32
+pub const ICON_CLOSE: u32 = 2u32
+pub const ICON_SIDEBAR_LEFT: u32 = 3u32
+pub const ICON_SIDEBAR_RIGHT: u32 = 4u32
+pub const ICON_PENCIL: u32 = 5u32
+pub const ICON_ARCHIVE: u32 = 6u32
+pub const ICON_RESTORE: u32 = 7u32
+pub const ICON_SETTINGS: u32 = 8u32
+pub const ICON_CHECK: u32 = 9u32
+pub const ICON_BULLET: u32 = 10u32
+
+// Cursor shapes (`ml_host_set_cursor`).
+pub const CURSOR_DEFAULT: u32 = 0u32
+pub const CURSOR_POINTER: u32 = 1u32
+pub const CURSOR_TEXT: u32 = 2u32
+
+// Focus targets.
+pub const FOCUS_NONE: u8 = 0u8
+pub const FOCUS_EDITOR: u8 = 1u8
+pub const FOCUS_RENAME: u8 = 2u8
+pub const FOCUS_BASE_DIR: u8 = 3u8
 
 // Host modifier bits.
 pub const MOD_SHIFT: u32 = 1u32
@@ -101,6 +132,8 @@ pub const HIT_TOGGLE_TASK: u8 = 19u8
 pub const HIT_OPEN_LINK: u8 = 20u8
 pub const HIT_FOCUS_EDITOR: u8 = 21u8
 pub const HIT_FOCUS_INPUT: u8 = 22u8
+pub const HIT_RENAME_NOTE: u8 = 23u8
+pub const HIT_ARCHIVE_NOTE: u8 = 24u8
 
 // ---------------------------------------------------------------------------
 // Frame model
@@ -110,7 +143,9 @@ pub enum Op {
     Fill { x: i32, y: i32, w: i32, h: i32, fill: u32, border: u32, border_w: i32, radius: i32 },
     ClipPush { x: i32, y: i32, w: i32, h: i32 },
     ClipPop,
-    Text { x: i32, y: i32, text: str, size: u32, face: u32, color: u32 },
+    Text { x: i32, y: i32, text: str, size: f32, face: u32, color: u32 },
+    Line { x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32 },
+    Icon { icon_id: u32, x: i32, y: i32, size: i32, color: u32 },
 }
 
 pub struct HitRect {
@@ -125,9 +160,18 @@ pub struct HitRect {
     pub layer: u8,
 }
 
+@derive(Copy)
+pub struct ClipRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 pub struct UiFrame {
     pub ops: Vec<Op>,
     pub hits: Vec<HitRect>,
+    pub clips: Vec<ClipRect>,
     pub visible_lines_rendered: u64,
     pub total_lines: u64,
 }
@@ -211,22 +255,32 @@ priv fn selection_u32(us: UiStyle, c: marklight.domain.ThemeColors) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Text metrics (deterministic, host-independent for headless layout)
+// Real host text measurement (headless host=0 uses the deterministic fallback)
 // ---------------------------------------------------------------------------
 
-pub fn char_count(s: str) -> i32 {
-    let n: i32 = 0
-    for c in s.chars() {
-        n += 1
+pub fn measure_text(host: u64, text: str, size_px: f32, face: u32) -> i32 needs { MlHost } {
+    if text.is_empty() {
+        return 0
     }
-    n
+    let bytes = std.bytes.of_str(text.clone())
+    let w = MlHost.ml_host_measure_text(host, bytes, size_px, face)
+    if w < 0 { 0 } else { w }
 }
 
-pub fn text_width(s: str, size: u32, face: u32) -> i32 {
-    let sz = size.to_i32()
-    let per: i32 = if face == FACE_MONO { (sz * 6) / 10 } else { (sz * 55) / 100 }
-    let pp = if per < 1 { 1 } else { per }
-    char_count(s) * pp
+pub fn hit_char(host: u64, text: str, size_px: f32, face: u32, target_x: i32) -> u64 needs { MlHost } {
+    if text.is_empty() || target_x <= 0 {
+        return 0u64
+    }
+    let bytes = std.bytes.of_str(text.clone())
+    let off = MlHost.ml_host_hit_char(host, bytes, size_px, face, target_x)
+    if off <= 0 {
+        return 0u64
+    }
+    let u = off.to_u64()
+    if u > text.len() {
+        return text.len()
+    }
+    text.floor_char_boundary(u)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,15 +294,50 @@ priv fn push_fill(mut f: UiFrame, x: i32, y: i32, w: i32, h: i32, fill: u32, bor
     f.ops.push(Op.Fill { x: x, y: y, w: w, h: h, fill: fill, border: border, border_w: border_w, radius: radius })
 }
 
+priv fn push_line(mut f: UiFrame, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32) {
+    f.ops.push(Op.Line { x0: x0, y0: y0, x1: x1, y1: y1, thickness: thickness, color: color })
+}
+
+priv fn push_icon(mut f: UiFrame, icon_id: u32, x: i32, y: i32, size: i32, color: u32) {
+    if size <= 0 {
+        return
+    }
+    f.ops.push(Op.Icon { icon_id: icon_id, x: x, y: y, size: size, color: color })
+}
+
 priv fn push_clip(mut f: UiFrame, x: i32, y: i32, w: i32, h: i32) {
     f.ops.push(Op.ClipPush { x: x, y: y, w: w, h: h })
+    let nx = if w < 0 { 0 } else { w }
+    let ny = if h < 0 { 0 } else { h }
+    let cx = x
+    let cy = y
+    let cw = nx
+    let ch = ny
+    if f.clips.len() > 0u64 {
+        let p = f.clips[f.clips.len() - 1u64]
+        let x0 = std.num.max<i32>(p.x, x)
+        let y0 = std.num.max<i32>(p.y, y)
+        let x1 = std.num.min<i32>(p.x + p.w, x + nx)
+        let y1 = std.num.min<i32>(p.y + p.h, y + ny)
+        let ww = if x1 > x0 { x1 - x0 } else { 0 }
+        let hh = if y1 > y0 { y1 - y0 } else { 0 }
+        f.clips.push(ClipRect { x: x0, y: y0, w: ww, h: hh })
+        return
+    }
+    f.clips.push(ClipRect { x: cx, y: cy, w: cw, h: ch })
 }
 
 priv fn push_clip_pop(mut f: UiFrame) {
     f.ops.push(Op.ClipPop)
+    if f.clips.len() > 0u64 {
+        match (try f.clips.pop()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
 }
 
-priv fn push_text(mut f: UiFrame, x: i32, y: i32, text: str, size: u32, face: u32, color: u32) {
+priv fn push_text(mut f: UiFrame, x: i32, y: i32, text: str, size: f32, face: u32, color: u32) {
     if text.is_empty() {
         return
     }
@@ -259,11 +348,29 @@ priv fn add_hit(mut f: UiFrame, x: i32, y: i32, w: i32, h: i32, op: u8, num: u64
     if w <= 0 || h <= 0 {
         return
     }
+    let hx = x
+    let hy = y
+    let hw = w
+    let hh = h
+    if f.clips.len() > 0u64 {
+        let cr = f.clips[f.clips.len() - 1u64]
+        let x0 = std.num.max<i32>(cr.x, hx)
+        let y0 = std.num.max<i32>(cr.y, hy)
+        let x1 = std.num.min<i32>(cr.x + cr.w, hx + hw)
+        let y1 = std.num.min<i32>(cr.y + cr.h, hy + hh)
+        if x1 <= x0 || y1 <= y0 {
+            return
+        }
+        hx = x0
+        hy = y0
+        hw = x1 - x0
+        hh = y1 - y0
+    }
     f.hits.push(HitRect {
-        x: x,
-        y: y,
-        w: w,
-        h: h,
+        x: hx,
+        y: hy,
+        w: hw,
+        h: hh,
         op: op,
         num: num,
         num2: num2,
@@ -272,14 +379,57 @@ priv fn add_hit(mut f: UiFrame, x: i32, y: i32, w: i32, h: i32, op: u8, num: u64
     })
 }
 
+priv fn truncate_to_width(host: u64, text: str, size: f32, face: u32, max_w: i32) -> (str, i32) needs { MlHost } {
+    let full_w = measure_text(host, text.clone(), size, face)
+    if full_w <= max_w || max_w <= 0 {
+        return (text.clone(), full_w)
+    }
+    let ell_w = measure_text(host, "…", size, face)
+    let n = text.len()
+    let p: u64 = 0
+    let best: u64 = 0
+    let best_w: i32 = 0
+    while p < n {
+        let np = next_char_boundary_local(text.clone(), p)
+        let cand = text[0..np].clone()
+        let cw = measure_text(host, cand, size, face) + ell_w
+        if cw > max_w {
+            break
+        }
+        best = np
+        best_w = cw
+        p = np
+    }
+    if best == 0u64 {
+        return ("…", ell_w)
+    }
+    let out = text[0..best].clone()
+    out.push("…")
+    (out, best_w)
+}
+
+// Next UTF-8 char boundary strictly after byte offset `p`.
+pub fn next_char_boundary_local(s: str, p: u64) -> u64 {
+    let n = s.len()
+    if p >= n {
+        return n
+    }
+    let q: u64 = p + 1u64
+    while q < n && !s.is_char_boundary(q) {
+        q += 1u64
+    }
+    q
+}
+
 priv fn button_box(
     mut f: UiFrame,
+    host: u64,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     label: str,
-    size: u32,
+    size: f32,
     face: u32,
     bg: u32,
     fg: u32,
@@ -291,12 +441,44 @@ priv fn button_box(
     num2: u64,
     arg: str,
     layer: u8,
-) {
+) needs { MlHost } {
     push_fill(mut f, x, y, w, h, bg, border, bw, radius)
-    let tw = text_width(label, size, face)
+    let tw = measure_text(host, label.clone(), size, face)
     let tx = x + (w - tw) / 2
     let ty = y + (h - size.to_i32()) / 2
     push_text(mut f, tx, ty, label, size, face, fg)
+    if op != HIT_NONE {
+        add_hit(mut f, x, y, w, h, op, num, num2, arg, layer)
+    }
+}
+
+// Icon-only square button with hover fill and measured vector icon.
+priv fn icon_button(
+    mut f: UiFrame,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    icon_id: u32,
+    icon_size: i32,
+    bg: u32,
+    hover_bg: u32,
+    fg: u32,
+    border: u32,
+    bw: i32,
+    radius: i32,
+    hovered: bool,
+    op: u8,
+    num: u64,
+    num2: u64,
+    arg: str,
+    layer: u8,
+) {
+    let fill = if hovered { hover_bg } else { bg }
+    push_fill(mut f, x, y, w, h, fill, border, bw, radius)
+    let ix = x + (w - icon_size) / 2
+    let iy = y + (h - icon_size) / 2
+    push_icon(mut f, icon_id, ix, iy, icon_size, fg)
     if op != HIT_NONE {
         add_hit(mut f, x, y, w, h, op, num, num2, arg, layer)
     }
@@ -316,8 +498,24 @@ priv struct UiLayout {
     pointer_x: i32
     pointer_y: i32
     pointer_valid: bool
-    editor_focused: bool
+    focus: u8
     focus_field: u8
+    hovered_hit: i64
+    hover_op: u8
+    hover_num: u64
+    hover_num2: u64
+    hover_arg: u64
+    last_active_hash: u64
+    dragging_editor: bool
+    drag_button: u32
+    click_count: u64
+    last_click_x: i32
+    last_click_y: i32
+    goal_x: i32
+    input_x: i32
+    input_y: i32
+    input_w: i32
+    input_scroll: i32
     side_x: i32
     side_y: i32
     side_w: i32
@@ -353,6 +551,22 @@ priv struct MapSeg {
     repl: bool
 }
 
+@derive(Copy)
+priv struct VisualRow {
+    logical_line: u64
+    disp_start: u64
+    disp_end: u64
+    content_start: u64
+    y: i32
+    h: i32
+    font_size: f32
+    is_hr: bool
+    quote_depth: u8
+    marker_kind: u8
+    marker_offset: u64
+    content_x_offset: i32
+}
+
 pub struct DecorCache {
     pub valid: bool
     pub tab_id: str
@@ -361,6 +575,8 @@ pub struct DecorCache {
     pub active_start: u64
     pub active_end: u64
     pub theme_id: str
+    pub theme_hash: u64
+    pub content_w: i32
     pub cache_builds: u64,
     pub cache_hits: u64,
     pub disp: str,
@@ -380,6 +596,8 @@ pub struct DecorCache {
     pub line_link_end: Vec<u64>,
     pub fill_lines: Vec<u64>,
     pub fill_colors: Vec<marklight.domain.Rgba>,
+    pub rows: Vec<VisualRow>,
+    pub rows_height: i32,
 }
 
 pub fn DecorCache.new() -> DecorCache {
@@ -391,6 +609,8 @@ pub fn DecorCache.new() -> DecorCache {
         active_start: 0u64,
         active_end: 0u64,
         theme_id: "",
+        theme_hash: 0u64,
+        content_w: 0,
         cache_builds: 0u64,
         cache_hits: 0u64,
         disp: "",
@@ -410,6 +630,8 @@ pub fn DecorCache.new() -> DecorCache {
         line_link_end: [],
         fill_lines: [],
         fill_colors: [],
+        rows: [],
+        rows_height: 0,
     }
 }
 
@@ -417,6 +639,7 @@ pub struct UiSession {
     pub frame: UiFrame,
     pub cache: DecorCache,
     pub layout: UiLayout,
+    pub host_handle: u64,
     pub close_requested: bool,
     pub frame_count: u64,
 }
@@ -426,10 +649,12 @@ pub fn UiSession.new(width: i32, height: i32) -> UiSession {
         frame: UiFrame {
             ops: [],
             hits: [],
+            clips: [],
             visible_lines_rendered: 0u64,
             total_lines: 0u64,
         },
         cache: DecorCache.new(),
+        host_handle: 0u64,
         layout: UiLayout {
             width: width,
             height: height,
@@ -439,8 +664,24 @@ pub fn UiSession.new(width: i32, height: i32) -> UiSession {
             pointer_x: 0,
             pointer_y: 0,
             pointer_valid: false,
-            editor_focused: false,
+            focus: FOCUS_NONE,
             focus_field: 0u8,
+            hovered_hit: -1i64,
+            hover_op: HIT_NONE,
+            hover_num: 0u64,
+            hover_num2: 0u64,
+            hover_arg: 0u64,
+            last_active_hash: 0u64,
+            dragging_editor: false,
+            drag_button: 0u32,
+            click_count: 0u64,
+            last_click_x: 0,
+            last_click_y: 0,
+            goal_x: -1,
+            input_x: 0,
+            input_y: 0,
+            input_w: 0,
+            input_scroll: 0,
             side_x: 0,
             side_y: 0,
             side_w: 0,
@@ -587,6 +828,120 @@ priv fn build_display(
         i = end
     }
     DisplayModel { disp: disp, segs: segs }
+}
+
+priv fn clamp_utf8(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    s.floor_char_boundary(p)
+}
+
+// Exact model byte -> display byte. Empty segs (Raw) is identity clamped to UTF-8.
+pub fn model_to_display(segs: Vec<MapSeg>, disp: str, model_byte: u64) -> u64 {
+    if segs.is_empty() {
+        return clamp_utf8(disp, model_byte)
+    }
+    let n = segs.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if segs[mid].m_end <= model_byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n {
+        return clamp_utf8(disp, disp.len())
+    }
+    let seg = segs[lo]
+    if seg.repl {
+        if model_byte <= seg.m_start {
+            return clamp_utf8(disp, seg.d_start)
+        }
+        if model_byte < seg.m_end {
+            return clamp_utf8(disp, seg.d_end)
+        }
+        return clamp_utf8(disp, seg.d_start)
+    }
+    if model_byte < seg.m_start {
+        return clamp_utf8(disp, seg.d_start)
+    }
+    let within = model_byte - seg.m_start
+    let d_end = seg.d_end
+    let raw = seg.d_start + within
+    let p = if raw > d_end { d_end } else { raw }
+    clamp_utf8(disp, p)
+}
+
+// Exact display byte -> model byte, clamped to a UTF-8 char boundary in `source`.
+pub fn display_to_model(segs: Vec<MapSeg>, source: str, disp_byte: u64) -> u64 {
+    if segs.is_empty() {
+        return clamp_utf8(source, disp_byte)
+    }
+    let n = segs.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if segs[mid].d_end <= disp_byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n {
+        return clamp_utf8(source, source.len())
+    }
+    let seg = segs[lo]
+    if seg.repl {
+        if disp_byte <= seg.d_start {
+            return clamp_utf8(source, seg.m_start)
+        }
+        return clamp_utf8(source, seg.m_end)
+    }
+    if disp_byte < seg.d_start {
+        return clamp_utf8(source, seg.m_start)
+    }
+    let within = disp_byte - seg.d_start
+    let m_end = seg.m_end
+    let raw = seg.m_start + within
+    let p = if raw > m_end { m_end } else { raw }
+    clamp_utf8(source, p)
+}
+
+pub fn theme_hash(c: marklight.domain.ThemeColors) -> u64 {
+    let h: u64 = 0u64
+    h = theme_hash_rgb(h, c.editor_bg)
+    h = theme_hash_rgb(h, c.sidebar_bg)
+    h = theme_hash_rgb(h, c.tab_bar_bg)
+    h = theme_hash_rgb(h, c.active_tab_bg)
+    h = theme_hash_rgb(h, c.hover_bg)
+    h = theme_hash_rgb(h, c.selection_bg)
+    h = theme_hash_rgb(h, c.border)
+    h = theme_hash_rgb(h, c.border_strong)
+    h = theme_hash_rgb(h, c.text_muted)
+    h = theme_hash_rgb(h, c.text_primary)
+    h = theme_hash_rgb(h, c.text_strong)
+    h = theme_hash_rgb(h, c.text_high)
+    h = theme_hash_rgb(h, c.danger)
+    h = theme_hash_rgb(h, c.list_marker)
+    h = theme_hash_rgb(h, c.heading)
+    h = theme_hash_rgb(h, c.code_fg)
+    h = theme_hash_rgb(h, c.code_bg)
+    h = theme_hash_rgb(h, c.quote_rule)
+    h = theme_hash_rgb(h, c.accent)
+    h = theme_hash_rgb(h, c.italic_accent)
+    h = theme_hash_rgb(h, c.archived_badge)
+    h = theme_hash_rgb(h, c.strike)
+    h
+}
+
+priv fn theme_hash_rgb(h0: u64, c: marklight.domain.Rgb) -> u64 {
+    let h = ((h0 * 131u64) + c.r.to_u64()) & 0x00FFFFFFFFFFFFFFu64
+    let h2 = ((h * 131u64) + c.g.to_u64()) & 0x00FFFFFFFFFFFFFFu64
+    ((h2 * 131u64) + c.b.to_u64()) & 0x00FFFFFFFFFFFFFFu64
 }
 
 priv fn cmp_span(a: marklight.domain.StyleSpan, b: marklight.domain.StyleSpan) -> std.Ordering {
@@ -871,10 +1226,513 @@ priv fn fill_for_line(lines: Vec<u64>, colors: Vec<marklight.domain.Rgba>, line:
 }
 
 // ---------------------------------------------------------------------------
+// Visual row layout (soft word wrapping, dynamic heights, vector markers)
+// ---------------------------------------------------------------------------
+
+priv fn lround_i32(x: f32) -> i32 {
+    (x + 0.5).to_i32()
+}
+
+priv fn row_height_for(font_size: f32) -> i32 {
+    let h = lround_i32(font_size * 1.55)
+    if h < 22 { 22 } else { h }
+}
+
+priv fn line_font_size(cache: DecorCache, raw: bool, li: u64) -> f32 {
+    let base: f32 = if raw { 14.0 } else { 15.5 }
+    if raw {
+        return base
+    }
+    let f = base
+    let ss = cache.line_span_start[li]
+    let se = cache.line_span_end[li]
+    let k = ss
+    while k < se {
+        let sp = cache.spans[k]
+        if sp.font_size > 0.0 && (sp.font_size < 19.5 || sp.font_size > 20.5) {
+            f = sp.font_size.to_f32()
+        }
+        k += 1u64
+    }
+    f
+}
+
+priv fn line_base_face(cache: DecorCache, li: u64, a: u64) -> u32 {
+    let mono = false
+    let bold = false
+    let italic = false
+    let ss = cache.line_span_start[li]
+    let se = cache.line_span_end[li]
+    let k = ss
+    while k < se {
+        let sp = cache.spans[k]
+        if sp.start <= a && a < sp.end {
+            if sp.mono { mono = true }
+            if sp.bold { bold = true }
+            if sp.italic { italic = true }
+        }
+        k += 1u64
+    }
+    if mono { FACE_MONO } else if bold { FACE_BOLD } else if italic { FACE_ITALIC } else { FACE_REGULAR }
+}
+
+priv fn repl_seg_at(cache: DecorCache, li: u64, pos: u64) -> Option<MapSeg> {
+    let s = cache.line_seg_start[li]
+    let e = cache.line_seg_end[li]
+    let k = s
+    while k < e {
+        let sg = cache.segs[k]
+        if sg.repl && sg.d_start == pos {
+            return .Some(sg)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+// Byte prefix matches for the Unicode replacement markers emitted by markdown.
+priv fn bytes_are(disp: str, pos: u64, end: u64, a: u8, b: u8, c: u8) -> bool {
+    if pos + 2u64 >= end || end > disp.len() {
+        return false
+    }
+    disp.byte(pos) == a && disp.byte(pos + 1u64) == b && disp.byte(pos + 2u64) == c
+}
+
+priv fn task_offset_for_line(cache: DecorCache, li: u64, fallback: u64) -> u64 {
+    let s = cache.line_link_start[li]
+    let e = cache.line_link_end[li]
+    let k = s
+    while k < e {
+        let lk = cache.links[k]
+        match parse_marker_offset(lk.url.clone()) {
+            .Some(off) => return off,
+            .None => {}
+        }
+        k += 1u64
+    }
+    fallback
+}
+
+priv fn build_rows(mut cache: DecorCache, host: u64, raw: bool, content_w: i32) needs { MlHost } {
+    cache.rows.clear()
+    let nlines = cache.line_starts.len()
+    let pad_x: i32 = 36
+    let wrap_base = content_w - pad_x * 2
+    let y: i32 = 0
+    let li: u64 = 0
+    while li < nlines {
+        let ls = cache.line_starts[li]
+        let le = cache.line_ends[li]
+        let font = line_font_size(cache, raw, li)
+        let base_face = line_base_face(cache, li, ls)
+        let rh = row_height_for(font)
+        let content_start = ls
+        let marker_kind: u8 = 0u8
+        let marker_offset: u64 = 0u64
+        let content_x_offset: i32 = 0
+        let quote_depth: u8 = 0u8
+        let is_hr = false
+        let p = content_start
+        if !raw && !cache.segs.is_empty() {
+            // Scan leading replacement markers: quotes, then task/bullet or horizontal rule.
+            while p < le {
+                if !bytes_are(cache.disp, p, le, 0xE2u8, 0x94u8, 0x82u8) {
+                    break
+                }
+                match repl_seg_at(cache, li, p) {
+                    .Some(_) => {
+                        quote_depth += 1u8
+                        p += 4u64
+                    }
+                    .None => break,
+                }
+            }
+            content_start = p
+            let marker_pos = p
+            if p < le {
+                let c0 = cache.disp.byte(p)
+                if c0 == 0xE2u8 && p + 4u64 <= le && bytes_are(cache.disp, p, le, 0xE2u8, 0x98u8, 0x90u8) {
+                    match repl_seg_at(cache, li, marker_pos) {
+                        .Some(sg) => {
+                            marker_kind = 1u8
+                            marker_offset = task_offset_for_line(cache, li, sg.m_start)
+                            p += 4u64
+                        }
+                        .None => {}
+                    }
+                } else if c0 == 0xE2u8 && p + 4u64 <= le && bytes_are(cache.disp, p, le, 0xE2u8, 0x98u8, 0x91u8) {
+                    match repl_seg_at(cache, li, marker_pos) {
+                        .Some(sg) => {
+                            marker_kind = 2u8
+                            marker_offset = task_offset_for_line(cache, li, sg.m_start)
+                            p += 4u64
+                        }
+                        .None => {}
+                    }
+                } else if c0 == 0xE2u8 && p + 4u64 <= le && bytes_are(cache.disp, p, le, 0xE2u8, 0x80u8, 0xA2u8) {
+                    match repl_seg_at(cache, li, marker_pos) {
+                        .Some(_) => {
+                            marker_kind = 3u8
+                            p += 4u64
+                        }
+                        .None => {}
+                    }
+                } else if c0 == 0xE2u8 && quote_depth == 0u8 && p + 48u64 <= le && bytes_are(cache.disp, p, le, 0xE2u8, 0x94u8, 0x80u8) {
+                    match repl_seg_at(cache, li, marker_pos) {
+                        .Some(sg) => {
+                            if sg.d_end - sg.d_start >= 16u64 {
+                                is_hr = true
+                                p = le
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            content_start = if marker_kind != 0u8 { p } else { content_start }
+        }
+        if is_hr {
+            cache.rows.push(VisualRow {
+                logical_line: li,
+                disp_start: ls,
+                disp_end: le,
+                content_start: le,
+                y: y,
+                h: rh,
+                font_size: font,
+                is_hr: true,
+                quote_depth: quote_depth,
+                marker_kind: 0u8,
+                marker_offset: 0u64,
+                content_x_offset: 0i32,
+            })
+            y += rh
+            li += 1u64
+            continue
+        }
+        let mox: i32 = if marker_kind == 1u8 || marker_kind == 2u8 {
+            26
+        } else if marker_kind == 3u8 {
+            20
+        } else {
+            0
+        }
+        let x_off = mox + (quote_depth.to_i32() * 16i32)
+        if p >= le {
+            cache.rows.push(VisualRow {
+                logical_line: li,
+                disp_start: ls,
+                disp_end: le,
+                content_start: p,
+                y: y,
+                h: rh,
+                font_size: font,
+                is_hr: false,
+                quote_depth: quote_depth,
+                marker_kind: marker_kind,
+                marker_offset: marker_offset,
+                content_x_offset: x_off,
+            })
+            y += rh
+            li += 1u64
+            continue
+        }
+        let first = true
+        let row_start = ls
+        while p < le {
+            let max_w = wrap_base
+            if first {
+                max_w = wrap_base - x_off
+            }
+            if max_w < 60 {
+                max_w = 60
+            }
+            let rem = cache.disp[p..le].clone()
+            let rem_len = rem.len()
+            let rem_w = measure_text(host, rem.clone(), font, base_face)
+            let row_end = le
+            if rem_w > max_w && rem_len > 0u64 {
+                let off = hit_char(host, rem.clone(), font, base_face, max_w)
+                if off > rem_len {
+                    off = rem_len
+                }
+                if off == rem_len {
+                    let q = rem_len - 1u64
+                    off = rem.floor_char_boundary(q)
+                }
+                let guard: u64 = 0u64
+                while off > 0u64 && guard < 64u64 {
+                    let pw = measure_text(host, rem[0..off].clone(), font, base_face)
+                    if pw <= max_w {
+                        break
+                    }
+                    let q = off - 1u64
+                    off = rem.floor_char_boundary(q)
+                    guard += 1u64
+                }
+                let ws: i64 = -1i64
+                let k: u64 = 0u64
+                while k < off && k < rem_len {
+                    let b = rem.byte(k)
+                    if b == 32u8 || b == 9u8 {
+                        ws = k.to_i64()
+                    }
+                    k += 1u64
+                }
+                let brk = off
+                if ws >= 0i64 {
+                    brk = ws.to_u64() + 1u64
+                }
+                if brk == 0u64 {
+                    brk = next_char_boundary_local(rem, 0u64)
+                }
+                if brk > rem_len {
+                    brk = rem_len
+                }
+                if brk == 0u64 {
+                    brk = next_char_boundary_local(rem, 0u64)
+                }
+                row_end = p + brk
+            }
+            let ck: u8 = if first { marker_kind } else { 0u8 }
+            let cmo: u64 = if first { marker_offset } else { 0u64 }
+            let cxo: i32 = if first { x_off } else { 0i32 }
+            let ccs: u64 = if first { content_start } else { p }
+            cache.rows.push(VisualRow {
+                logical_line: li,
+                disp_start: row_start,
+                disp_end: row_end,
+                content_start: ccs,
+                y: y,
+                h: rh,
+                font_size: font,
+                is_hr: false,
+                quote_depth: quote_depth,
+                marker_kind: ck,
+                marker_offset: cmo,
+                content_x_offset: cxo,
+            })
+            y += rh
+            row_start = row_end
+            p = row_end
+            first = false
+        }
+        li += 1u64
+    }
+    cache.rows_height = y
+}
+
+@derive(Copy)
+priv struct RowBound {
+    a: u64
+    b: u64
+}
+
+priv fn collect_row_bounds(cache: DecorCache, row: VisualRow, mut out: Vec<u64>) {
+    out.clear()
+    let cs = row.content_start
+    let ce = row.disp_end
+    out.push(cs)
+    out.push(ce)
+    if ce <= cs {
+        return
+    }
+    let li = row.logical_line
+    let ss = cache.line_span_start[li]
+    let se = cache.line_span_end[li]
+    let k = ss
+    while k < se {
+        let sp = cache.spans[k]
+        if sp.start > cs && sp.start < ce { out.push(sp.start) }
+        if sp.end > cs && sp.end < ce { out.push(sp.end) }
+        k += 1u64
+    }
+    let ts = cache.line_strike_start[li]
+    let te = cache.line_strike_end[li]
+    let k2 = ts
+    while k2 < te {
+        let sr = cache.strikes[k2]
+        if sr.start > cs && sr.start < ce { out.push(sr.start) }
+        if sr.end > cs && sr.end < ce { out.push(sr.end) }
+        k2 += 1u64
+    }
+    let lks = cache.line_link_start[li]
+    let lke = cache.line_link_end[li]
+    let k3 = lks
+    while k3 < lke {
+        let lk = cache.links[k3]
+        if lk.start > cs && lk.start < ce { out.push(lk.start) }
+        if lk.end > cs && lk.end < ce { out.push(lk.end) }
+        k3 += 1u64
+    }
+    sort_unique(mut out)
+}
+
+priv struct ChunkStyle {
+    sz: f32
+    face: u32
+    fg: u32
+    bg: Option<marklight.domain.Rgba>
+    bg_radius: i32
+    underline: bool
+    link_url: str
+    is_task_link: bool
+}
+
+priv fn resolve_row_style(cache: DecorCache, c: marklight.domain.ThemeColors, li: u64, a: u64, default_sz: f32) -> ChunkStyle {
+    let color: Option<marklight.domain.Rgba> = .None
+    let bg: Option<marklight.domain.Rgba> = .None
+    let bold = false
+    let italic = false
+    let mono = false
+    let underline = false
+    let strike = false
+    let font_size: f64 = 0.0
+    let bg_radius: f64 = 0.0
+    let ss = cache.line_span_start[li]
+    let se = cache.line_span_end[li]
+    let k = ss
+    while k < se {
+        let sp = cache.spans[k]
+        if sp.start <= a && a < sp.end {
+            match sp.color {
+                .Some(col) => { color = .Some(col) }
+                .None => {}
+            }
+            match sp.bg {
+                .Some(bgc) => { bg = .Some(bgc) }
+                .None => {}
+            }
+            if sp.bold { bold = true }
+            if sp.italic { italic = true }
+            if sp.mono { mono = true }
+            if sp.underline { underline = true }
+            if sp.font_size > font_size && (sp.font_size < 19.5 || sp.font_size > 20.5) { font_size = sp.font_size }
+            if sp.bg_radius > bg_radius { bg_radius = sp.bg_radius }
+        }
+        k += 1u64
+    }
+    let ts = cache.line_strike_start[li]
+    let te = cache.line_strike_end[li]
+    let k2 = ts
+    while k2 < te {
+        let sr = cache.strikes[k2]
+        if sr.start <= a && a < sr.end { strike = true }
+        k2 += 1u64
+    }
+    let link_url = ""
+    let is_task_link = false
+    let lks = cache.line_link_start[li]
+    let lke = cache.line_link_end[li]
+    let k3 = lks
+    while k3 < lke {
+        let lk = cache.links[k3]
+        if lk.start <= a && a < lk.end {
+            link_url = lk.url.clone()
+            if link_url.starts_with("task:") {
+                is_task_link = true
+            }
+        }
+        k3 += 1u64
+    }
+    let sz: f32 = if font_size > 0.0 { font_size.to_f32() } else { default_sz }
+    let face: u32 = if mono {
+        FACE_MONO
+    } else if bold {
+        FACE_BOLD
+    } else if italic {
+        FACE_ITALIC
+    } else {
+        FACE_REGULAR
+    }
+    let fg = match color {
+        .Some(col) => argb_rgba(col),
+        .None => argb_rgb(c.text_primary),
+    }
+    if strike { fg = argb_rgb(c.text_muted) }
+    if link_url != "" && !is_task_link { fg = argb_rgb(c.accent) }
+    ChunkStyle {
+        sz: sz,
+        face: face,
+        fg: fg,
+        bg: bg,
+        bg_radius: if bg_radius > 0.0 { bg_radius.to_i32() } else { 0 },
+        underline: underline,
+        link_url: link_url,
+        is_task_link: is_task_link,
+    }
+}
+
+// Measure a display sub-range [from, to) of a visual row using its real chunk faces.
+priv fn measure_row_range(host: u64, cache: DecorCache, c: marklight.domain.ThemeColors, row: VisualRow, from: u64, to: u64, bounds: Vec<u64>) -> i32 needs { MlHost } {
+    if to <= from {
+        return 0
+    }
+    let total: i32 = 0
+    let cs = row.content_start
+    let ce = row.disp_end
+    let f0 = if from < cs { cs } else { from }
+    let t0 = if to > ce { ce } else { to }
+    if t0 <= f0 {
+        return 0
+    }
+    let i: u64 = 0
+    while i + 1u64 < bounds.len() {
+        let a = bounds[i]
+        let b = bounds[i + 1u64]
+        i += 1u64
+        if b <= f0 { continue }
+        if a >= t0 { break }
+        let sa = if a < f0 { f0 } else { a }
+        let sb = if b > t0 { t0 } else { b }
+        if sb <= sa { continue }
+        let st = resolve_row_style(cache, c, row.logical_line, sa, row.font_size)
+        total += measure_text(host, cache.disp[sa..sb].clone(), st.sz, st.face)
+    }
+    total
+}
+
+// Find visual row index containing display byte (prefer earlier row at wrap boundary).
+priv fn row_index_for_disp(cache: DecorCache, disp_byte: u64) -> u64 {
+    let n = cache.rows.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if cache.rows[mid].disp_end <= disp_byte && mid + 1u64 < n {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n { n - 1u64 } else { lo }
+}
+
+priv fn first_visible_row(cache: DecorCache, scroll_y: i32, pad_y: i32) -> u64 {
+    let n = cache.rows.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let bottom = pad_y + cache.rows[mid].y + cache.rows[mid].h
+        if bottom <= scroll_y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+
+// ---------------------------------------------------------------------------
 // Cache build/refresh
 // ---------------------------------------------------------------------------
 
-priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, tab_idx: u64, mode: marklight.domain.ViewMode) -> bool {
+priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, tab_idx: u64, mode: marklight.domain.ViewMode, host: u64, content_w: i32) -> bool needs { MlHost } {
     let tab_id = state.tabs[tab_idx].id.clone()
     let rev = state.tabs[tab_idx].revision
     let a_start: u64 = 0u64
@@ -888,13 +1746,17 @@ priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, ta
         a_end = 0u64
     }
     let theme_id = state.theme.id.clone()
+    let thash = theme_hash(state.theme_colors)
+    let cw = if content_w < 80 { 80 } else { content_w }
     if cache.valid
         && cache.tab_id == tab_id
         && cache.revision == rev
         && cache.mode == mode_u8(mode)
         && cache.active_start == a_start
         && cache.active_end == a_end
-        && cache.theme_id == theme_id {
+        && cache.theme_id == theme_id
+        && cache.theme_hash == thash
+        && cache.content_w == cw {
         cache.cache_hits += 1u64
         return false
     }
@@ -906,6 +1768,8 @@ priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, ta
     cache.active_start = a_start
     cache.active_end = a_end
     cache.theme_id = theme_id
+    cache.theme_hash = thash
+    cache.content_w = cw
 
     let text = state.tabs[tab_idx].buffer.text.clone()
     let colors = state.theme_colors
@@ -1011,6 +1875,7 @@ priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, ta
     cache.line_link_end = lle
     cache.fill_lines = fill_lines
     cache.fill_colors = fill_colors
+    build_rows(mut cache, host, mode is marklight.domain.ViewMode.Raw, cw)
     true
 }
 
@@ -1018,7 +1883,45 @@ priv fn ensure_cache(mut cache: DecorCache, state: marklight.domain.AppState, ta
 // Sidebar rendering
 // ---------------------------------------------------------------------------
 
-priv fn render_sidebar(mut f: UiFrame, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) {
+priv fn hover_match(lay: UiLayout, op: u8, num: u64, num2: u64, arg: str) -> bool {
+    lay.hovered_hit >= 0i64 && lay.hover_op == op && lay.hover_num == num && lay.hover_num2 == num2 && lay.hover_arg == str_hash(arg)
+}
+
+priv fn hover_arg_match(lay: UiLayout, op: u8, arg: str) -> bool {
+    if lay.hovered_hit < 0i64 || lay.hover_op != op {
+        return false
+    }
+    lay.hover_arg == str_hash(arg)
+}
+
+pub fn str_hash(s: str) -> u64 {
+    let h: u64 = 0u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = ((h * 131u64) + s.byte(i).to_u64()) & 0x00FFFFFFFFFFFFFFu64
+        i += 1u64
+    }
+    h
+}
+
+priv fn draw_scrollbar(mut f: UiFrame, x: i32, y: i32, w: i32, h: i32, scroll: i32, max_scroll: i32, track_c: u32, thumb_c: u32) {
+    if max_scroll <= 0 || h <= 8 || w <= 0 {
+        return
+    }
+    let track_h = h
+    push_fill(mut f, x, y, w, track_h, track_c, 0u32, 0, w / 2)
+    let total = max_scroll + track_h
+    let thumb_h = (track_h * track_h) / total
+    if thumb_h < 24 { thumb_h = 24 }
+    if thumb_h > track_h { thumb_h = track_h }
+    let thumb_y = y + ((track_h - thumb_h) * scroll) / max_scroll
+    if thumb_y < y { thumb_y = y }
+    if thumb_y + thumb_h > y + track_h { thumb_y = y + track_h - thumb_h }
+    push_fill(mut f, x, thumb_y, w, thumb_h, thumb_c, 0u32, 0, w / 2)
+}
+
+priv fn render_sidebar(mut f: UiFrame, host: u64, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) needs { MlHost } {
     let collapsed = state.config.sidebar_collapsed
     lay.side_x = 0
     lay.side_y = 0
@@ -1035,15 +1938,17 @@ priv fn render_sidebar(mut f: UiFrame, state: marklight.domain.AppState, c: mark
     let muted = argb_rgb(c.text_muted)
     let strong = argb_rgb(c.text_strong)
     let accent = argb_rgb(c.accent)
+    let hover_bg = argb_rgb(c.hover_bg)
+    let transparent = 0u32
     push_fill(mut f, 0, 0, SIDEBAR_W, lay.height, bg, 0u32, 0, 0)
     push_fill(mut f, SIDEBAR_W - 1, 0, 1, lay.height, border, 0u32, 0, 0)
 
-    // Header: title, +, Settings.
-    push_text(mut f, 12, 14, "Marklight", 15u32, FACE_BOLD, strong)
-    button_box(mut f, 144, 8, 26, 28, "+", 15u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_NEW_NOTE, 0u64, 0u64, "", 0u8)
-    button_box(mut f, 174, 8, 60, 28, "Settings", 11u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_TOGGLE_SETTINGS, 0u64, 0u64, "", 0u8)
+    // Header: title + vector plus button.
+    push_text(mut f, 12, 14, "Marklight", 15.0f32, FACE_BOLD, strong)
+    let new_hov = hover_match(lay, HIT_NEW_NOTE, 0u64, 0u64, "")
+    icon_button(mut f, 200, 8, 28, 28, ICON_PLUS, 14, bg, hover_bg, primary, border, us.control_border, us.control_radius, new_hov, HIT_NEW_NOTE, 0u64, 0u64, "", 0u8)
 
-    // Active / Archived filter tabs with counts.
+    // Active / Archived filter tabs with measured labels.
     let archived_count: u64 = 0u64
     let ni: u64 = 0
     while ni < state.notes.len() {
@@ -1057,12 +1962,17 @@ priv fn render_sidebar(mut f: UiFrame, state: marklight.domain.AppState, c: mark
     let active_label = "Active (${active_count})"
     let archived_label = "Archived (${archived_count})"
     let sel_bg = argb_rgb(c.selection_bg)
-    button_box(mut f, 8, 46, 108, 26, active_label, 11u32, FACE_REGULAR, if is_archived_filter { bg } else { sel_bg }, primary, border, us.control_border, us.control_radius, HIT_SIDEBAR_FILTER, 0u64, 0u64, "", 0u8)
-    button_box(mut f, 122, 46, 110, 26, archived_label, 11u32, FACE_REGULAR, if is_archived_filter { sel_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_SIDEBAR_FILTER, 1u64, 0u64, "", 0u8)
+    let ah = hover_match(lay, HIT_SIDEBAR_FILTER, 0u64, 0u64, "")
+    let bh = hover_match(lay, HIT_SIDEBAR_FILTER, 1u64, 0u64, "")
+    let afill = if !is_archived_filter { sel_bg } else if ah { hover_bg } else { bg }
+    let bfill = if is_archived_filter { sel_bg } else if bh { hover_bg } else { bg }
+    button_box(mut f, host, 8, 46, 108, 26, active_label, 11.0f32, FACE_REGULAR, afill, primary, border, us.control_border, us.control_radius, HIT_SIDEBAR_FILTER, 0u64, 0u64, "", 0u8)
+    button_box(mut f, host, 122, 46, 110, 26, archived_label, 11.0f32, FACE_REGULAR, bfill, primary, border, us.control_border, us.control_radius, HIT_SIDEBAR_FILTER, 1u64, 0u64, "", 0u8)
 
     // Note list.
     let list_y = 78i32
-    let list_h = lay.height - list_y - 52i32
+    let footer_h = 44i32
+    let list_h = lay.height - list_y - footer_h
     if list_h < 0 {
         list_h = 0
     }
@@ -1084,7 +1994,7 @@ priv fn render_sidebar(mut f: UiFrame, state: marklight.domain.AppState, c: mark
     push_clip(mut f, 0, list_y, SIDEBAR_W, list_h)
     if notes.is_empty() {
         let empty_label = if is_archived_filter { "No archived notes" } else { "No notes yet" }
-        push_text(mut f, 12, list_y + 8, empty_label, 12u32, FACE_REGULAR, muted)
+        push_text(mut f, 12, list_y + 8, empty_label, 12.0f32, FACE_REGULAR, muted)
     } else {
         let first: i64 = (lay.sidebar_scroll / row_stride).to_i64()
         let last_n = notes.len().to_i64()
@@ -1115,41 +2025,67 @@ priv fn render_sidebar(mut f: UiFrame, state: marklight.domain.AppState, c: mark
                     }
                     d
                 }
-                let row_bg = if active { argb_rgb(c.hover_bg) } else { bg }
-                let row_border = if active { selection_u32(us, c) } else { 0u32 }
-                let row_bw = if active { 1 } else { 0 }
-                push_fill(mut f, 8, row_y, SIDEBAR_W - 16, 32, row_bg, row_border, row_bw, us.control_radius)
-                push_text(mut f, 18, row_y + 8, title.clone(), 13u32, FACE_REGULAR, primary)
-                if dirty {
-                    let tw = text_width(title.clone(), 13u32, FACE_REGULAR)
-                    push_text(mut f, 18 + tw + 4, row_y + 8, "*", 13u32, FACE_BOLD, accent)
+                let row_hov = hover_arg_match(lay, HIT_OPEN_NOTE, note_id.clone())
+                if hover_arg_match(lay, HIT_RENAME_NOTE, note_id.clone()) || hover_arg_match(lay, HIT_ARCHIVE_NOTE, note_id.clone()) || hover_arg_match(lay, HIT_RESTORE_NOTE, note_id.clone()) {
+                    row_hov = true
+                }
+                let row_bg = if active { hover_bg } else if row_hov { hover_bg } else { bg }
+                push_fill(mut f, 8, row_y, SIDEBAR_W - 16, 32, row_bg, 0u32, 0, us.control_radius)
+                if active {
+                    push_fill(mut f, 8, row_y, 3, 32, selection_u32(us, c), 0u32, 0, 2)
                 }
                 add_hit(mut f, 8, row_y, SIDEBAR_W - 16, 32, HIT_OPEN_NOTE, 0u64, 0u64, note_id.clone(), 0u8)
+                // Per-row actions on the right: icon buttons or Restore.
+                let action_x = SIDEBAR_W - 8
                 if notes[ui].archived {
                     let bw = 58i32
-                    let bx = 8 + (SIDEBAR_W - 16) - bw - 4
-                    button_box(mut f, bx, row_y + 4, bw, 24, "Restore", 11u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, note_id.clone(), 0u8)
+                    action_x = action_x - bw - 3
+                    let rh = hover_match(lay, HIT_RESTORE_NOTE, 0u64, 0u64, note_id.clone())
+                    button_box(mut f, host, action_x, row_y + 4, bw, 24, "Restore", 11.0f32, FACE_REGULAR, if rh { hover_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, note_id.clone(), 0u8)
+                } else {
+                    // archive icon then pencil icon (right to left)
+                    let aw = 22i32
+                    action_x = action_x - aw - 1
+                    let ah2 = hover_match(lay, HIT_ARCHIVE_NOTE, 0u64, 0u64, note_id.clone())
+                    icon_button(mut f, action_x, row_y + 5, aw, 22, ICON_ARCHIVE, 13, bg, hover_bg, primary, transparent, 0, us.control_radius, ah2, HIT_ARCHIVE_NOTE, 0u64, 0u64, note_id.clone(), 0u8)
+                    action_x = action_x - aw - 1
+                    let rnh = hover_match(lay, HIT_RENAME_NOTE, 0u64, 0u64, note_id.clone())
+                    icon_button(mut f, action_x, row_y + 5, aw, 22, ICON_PENCIL, 13, bg, hover_bg, primary, transparent, 0, us.control_radius, rnh, HIT_RENAME_NOTE, 0u64, 0u64, note_id.clone(), 0u8)
+                }
+                let max_title_w = action_x - 18 - 8 - 12
+                let (tt, tw_meas) = truncate_to_width(host, title.clone(), 13.0f32, FACE_REGULAR, max_title_w)
+                push_text(mut f, 18, row_y + 8, tt, 13.0f32, FACE_REGULAR, if active { strong } else { primary })
+                if dirty {
+                    push_icon(mut f, ICON_BULLET, 18 + tw_meas + 3, row_y + 11, 10, accent)
                 }
             }
             i += 1i64
         }
     }
     push_clip_pop(mut f)
+    draw_scrollbar(mut f, SIDEBAR_W - 5, list_y + 2, 3, list_h - 4, lay.sidebar_scroll, max_scroll, argb_rgb(c.border), argb_rgb(c.text_muted))
 
-    // Footer: active theme name + shortcut hint.
-    let footer_y = lay.height - 52i32
-    if footer_y > list_y {
+    // Footer: clickable Settings row (gear + theme name + accent dot).
+    let footer_y = lay.height - footer_h
+    if footer_y > list_y - 1 {
         push_fill(mut f, 0, footer_y, SIDEBAR_W, 1, border, 0u32, 0, 0)
     }
-    push_text(mut f, 12, footer_y + 8, state.theme.name.clone(), 11u32, FACE_REGULAR, muted)
-    push_text(mut f, 12, footer_y + 26, "Ctrl+N new · Ctrl+, settings", 10u32, FACE_REGULAR, muted)
+    let f_hov = hover_match(lay, HIT_TOGGLE_SETTINGS, 0u64, 0u64, "")
+    push_fill(mut f, 0, footer_y, SIDEBAR_W, footer_h, if f_hov { hover_bg } else { bg }, 0u32, 0, 0)
+    push_icon(mut f, ICON_SETTINGS, 12, footer_y + 15, 14, primary)
+    let theme_hint_w = 36i32
+    let (tname, _) = truncate_to_width(host, state.theme.name.clone(), 12.0f32, FACE_REGULAR, SIDEBAR_W - 34 - theme_hint_w - 12)
+    push_text(mut f, 34, footer_y + 14, tname, 12.0f32, FACE_REGULAR, primary)
+    push_fill(mut f, SIDEBAR_W - 20, footer_y + 18, 8, 8, accent, 0u32, 0, 4)
+    push_text(mut f, 12, footer_y + 27, "Ctrl+,", 9.5f32, FACE_REGULAR, muted)
+    add_hit(mut f, 0, footer_y, SIDEBAR_W, footer_h, HIT_TOGGLE_SETTINGS, 0u64, 0u64, "", 0u8)
 }
 
 // ---------------------------------------------------------------------------
 // Tab bar rendering
 // ---------------------------------------------------------------------------
 
-priv fn render_tabs(mut f: UiFrame, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) {
+priv fn render_tabs(mut f: UiFrame, host: u64, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) needs { MlHost } {
     let x0 = if state.config.sidebar_collapsed { 0 } else { SIDEBAR_W }
     let w = lay.width - x0
     if w <= 0 {
@@ -1161,11 +2097,15 @@ priv fn render_tabs(mut f: UiFrame, state: marklight.domain.AppState, c: marklig
     let muted = argb_rgb(c.text_muted)
     let accent = argb_rgb(c.accent)
     let badge = argb_rgb(c.archived_badge)
+    let hover_bg = argb_rgb(c.hover_bg)
+    let side_bg = argb_rgb(c.sidebar_bg)
+    let transparent = 0u32
     push_fill(mut f, x0, 0, w, TAB_BAR_H, bg, 0u32, 0, 0)
     push_fill(mut f, x0, TAB_BAR_H - 1, w, 1, border, 0u32, 0, 0)
 
-    let toggle_label = if state.config.sidebar_collapsed { "▶" } else { "◀" }
-    button_box(mut f, x0 + 6, 6, 28, 28, toggle_label, 12u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), primary, border, us.control_border, us.control_radius, HIT_TOGGLE_SIDEBAR, 0u64, 0u64, "", 0u8)
+    let toggle_icon = if state.config.sidebar_collapsed { ICON_SIDEBAR_RIGHT } else { ICON_SIDEBAR_LEFT }
+    let thov = hover_match(lay, HIT_TOGGLE_SIDEBAR, 0u64, 0u64, "")
+    icon_button(mut f, x0 + 6, 6, 28, 28, toggle_icon, 14, side_bg, hover_bg, primary, border, us.control_border, us.control_radius, thov, HIT_TOGGLE_SIDEBAR, 0u64, 0u64, "", 0u8)
 
     let ai = active_tab_index(state)
     let has_active = ai is .Some(_)
@@ -1180,9 +2120,13 @@ priv fn render_tabs(mut f: UiFrame, state: marklight.domain.AppState, c: marklig
         tabs_right = mode_x - 6
     }
 
-    // Tabs.
-    let tx = x0 + 40
-    push_clip(mut f, x0 + 40, 0, tabs_right - (x0 + 40), TAB_BAR_H)
+    // Tabs strip with clipped hit rects and measured layout.
+    let strip_x = x0 + 40
+    let strip_w = tabs_right - strip_x
+    if strip_w > 0 {
+        push_clip(mut f, strip_x, 0, strip_w, TAB_BAR_H)
+    }
+    let tx = strip_x
     let ti: u64 = 0
     while ti < state.tabs.len() {
         let id = state.tabs[ti].id.clone()
@@ -1193,70 +2137,82 @@ priv fn render_tabs(mut f: UiFrame, state: marklight.domain.AppState, c: marklig
         }
         let dirty = state.tabs[ti].is_dirty()
         let archived = state.tabs[ti].archived
-        let title_w = text_width(title.clone(), 13u32, FACE_REGULAR)
-        let tw = 44 + title_w
-        if dirty {
-            tw += 10
-        }
-        if archived {
-            tw += 56
-        }
-        if tw < 72 {
-            tw = 72
-        }
+        let (tt, title_w) = truncate_to_width(host, title.clone(), 13.0f32, FACE_REGULAR, 155)
+        let need: i32 = 10 + title_w + 5
+        if dirty { need += 12 }
+        if archived { need += 16 + 10 }
+        need += 24 + 8
+        if need < 72 { need = 72 }
+        let tw = need
         if tx + tw > tabs_right {
             break
         }
-        let tab_bg = if active { argb_rgb(c.active_tab_bg) } else { bg }
-        let tab_border = if active { selection_u32(us, c) } else { 0u32 }
-        let tab_bw = if active { 1 } else { 0 }
-        push_fill(mut f, tx, 5, tw, 30, tab_bg, tab_border, tab_bw, us.control_radius)
-        push_text(mut f, tx + 8, 12, title.clone(), 13u32, FACE_REGULAR, primary)
-        let cx = tx + 8 + title_w
+        let hov_tab = hover_arg_match(lay, HIT_SELECT_TAB, id.clone())
+        let hov_close = hover_arg_match(lay, HIT_CLOSE_TAB, id.clone())
+        let tab_bg = if active { argb_rgb(c.active_tab_bg) } else if hov_tab || hov_close { hover_bg } else { bg }
+        push_fill(mut f, tx, 5, tw, 30, tab_bg, 0u32, 0, us.control_radius)
+        if active {
+            push_fill(mut f, tx + 2, 5 + 30 - 2, tw - 4, 2, selection_u32(us, c), 0u32, 0, 1)
+        }
+        push_text(mut f, tx + 10, 13, tt, 13.0f32, FACE_REGULAR, if active { primary } else { primary })
+        let cx = tx + 10 + title_w + 5
         if dirty {
-            push_text(mut f, cx + 3, 12, "*", 13u32, FACE_BOLD, accent)
-            cx += 10
+            push_icon(mut f, ICON_BULLET, cx, 16, 10, accent)
+            cx += 12
         }
         if archived {
-            push_text(mut f, cx + 4, 14, "Archived", 10u32, FACE_REGULAR, badge)
+            let bw_label = "Archived"
+            let bw_txt = measure_text(host, bw_label, 10.0f32, FACE_REGULAR)
+            let pill_w = bw_txt + 10
+            push_fill(mut f, cx, 11, pill_w, 18, badge & 0x1FFFFFFFu32, 0u32, 0, us.card_radius)
+            push_text(mut f, cx + 5, 14, bw_label, 10.0f32, FACE_REGULAR, badge)
+            cx += pill_w + 6
         }
+        let close_x = tx + tw - 26
         add_hit(mut f, tx, 5, tw, 30, HIT_SELECT_TAB, 0u64, 0u64, id.clone(), 0u8)
-        button_box(mut f, tx + tw - 26, 8, 22, 24, "×", 14u32, FACE_REGULAR, 0u32, muted, 0u32, 0, us.control_radius, HIT_CLOSE_TAB, 0u64, 0u64, id.clone(), 0u8)
+        icon_button(mut f, close_x, 8, 22, 24, ICON_CLOSE, 12, transparent, hover_bg, muted, transparent, 0, us.control_radius, hov_close, HIT_CLOSE_TAB, 0u64, 0u64, id.clone(), 0u8)
         tx += tw + 4
         ti += 1u64
     }
-    push_clip_pop(mut f)
+    if strip_w > 0 {
+        push_clip_pop(mut f)
+    }
 
-    // New note button.
-    button_box(mut f, new_x, 6, new_w, 28, "+", 15u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), primary, border, us.control_border, us.control_radius, HIT_NEW_NOTE, 0u64, 0u64, "", 0u8)
+    // New note button (+).
+    let nhav = hover_match(lay, HIT_NEW_NOTE, 0u64, 0u64, "")
+    icon_button(mut f, new_x, 6, new_w, 28, ICON_PLUS, 14, side_bg, hover_bg, primary, border, us.control_border, us.control_radius, nhav, HIT_NEW_NOTE, 0u64, 0u64, "", 0u8)
 
     if ai is .Some(aiu) {
         let tab_id = state.tabs[aiu].id.clone()
         let archived = state.tabs[aiu].archived
         let mode = state.tabs[aiu].mode
-        // Raw / Preview / Read segmented switch.
+        // Raw / Preview / Read segmented switch; disabled entries emit no hit.
         let labels = ["Raw", "Preview", "Read"]
         let mi: u64 = 0
         while mi < 3u64 {
             let selected = mode_u8(mode).to_u64() == mi
             let enabled = !archived || mi == 2u64
             let bx = mode_x + mi.to_i32() * 54
-            let bbg = if selected { argb_rgb(c.selection_bg) } else { argb_rgb(c.sidebar_bg) }
+            let hov = enabled && hover_match(lay, HIT_SET_MODE, mi, 0u64, "")
+            let bbg = if selected { argb_rgb(c.selection_bg) } else if hov { hover_bg } else { side_bg }
             let fg = if enabled { primary } else { muted }
-            button_box(mut f, bx, 6, 52, 28, labels[mi], 12u32, FACE_REGULAR, bbg, fg, border, us.control_border, us.control_radius, HIT_SET_MODE, mi, 0u64, "", 0u8)
+            let mop = if enabled { HIT_SET_MODE } else { HIT_NONE }
+            button_box(mut f, host, bx, 6, 52, 28, labels[mi], 12.0f32, FACE_REGULAR, bbg, fg, border, us.control_border, us.control_radius, mop, mi, 0u64, "", 0u8)
             mi += 1u64
         }
         // Archive / Restore active.
         if archived {
-            button_box(mut f, archive_x, 6, 72, 28, "Restore", 12u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), primary, border, us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id, 0u8)
+            let hov = hover_match(lay, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id.clone())
+            button_box(mut f, host, archive_x, 6, 72, 28, "Restore", 12.0f32, FACE_REGULAR, if hov { hover_bg } else { side_bg }, primary, border, us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id, 0u8)
         } else {
-            button_box(mut f, archive_x, 6, 72, 28, "Archive", 12u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), primary, border, us.control_border, us.control_radius, HIT_ARCHIVE_ACTIVE, 0u64, 0u64, "", 0u8)
+            let hov = hover_match(lay, HIT_ARCHIVE_ACTIVE, 0u64, 0u64, "")
+            button_box(mut f, host, archive_x, 6, 72, 28, "Archive", 12.0f32, FACE_REGULAR, if hov { hover_bg } else { side_bg }, primary, border, us.control_border, us.control_radius, HIT_ARCHIVE_ACTIVE, 0u64, 0u64, "", 0u8)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Editor rendering (virtualized O(visible lines))
+// Editor rendering (visual rows, soft wrap, virtualized O(visible rows))
 // ---------------------------------------------------------------------------
 
 priv fn add_boundary(mut bounds: Vec<u64>, at: u64, lo: u64, hi: u64) {
@@ -1289,72 +2245,107 @@ priv fn sort_unique(mut xs: Vec<u64>) {
     xs.truncate(w)
 }
 
-priv fn render_editor_line(
+priv fn row_x_for_disp(host: u64, cache: DecorCache, c: marklight.domain.ThemeColors, row: VisualRow, disp_pos: u64) -> i32 needs { MlHost } {
+    let b: Vec<u64> = []
+    collect_row_bounds(cache, row, mut b)
+    let pos = if disp_pos > row.disp_end { row.disp_end } else { disp_pos }
+    row.content_x_offset + measure_row_range(host, cache, c, row, row.content_start, pos, b)
+}
+
+priv fn selection_display_range(cache: DecorCache, buffer: marklight.domain.TextBuffer) -> (u64, u64, bool) {
+    let a = buffer.cursor_start
+    let b = buffer.cursor_end
+    if a == b {
+        return (0u64, 0u64, false)
+    }
+    let m0 = if a < b { a } else { b }
+    let m1 = if a < b { b } else { a }
+    let d0 = model_to_display(cache.segs.clone(), cache.disp.clone(), m0)
+    let d1 = model_to_display(cache.segs.clone(), cache.disp.clone(), m1)
+    if d1 <= d0 {
+        return (d0, d0, false)
+    }
+    (d0, d1, true)
+}
+
+priv fn render_editor_row(
     mut f: UiFrame,
+    host: u64,
     cache: DecorCache,
-    state: marklight.domain.AppState,
-    tab_idx: u64,
     c: marklight.domain.ThemeColors,
     us: UiStyle,
     raw: bool,
+    row: VisualRow,
+    row_y: i32,
     ed_x: i32,
-    ed_content_y: i32,
     ed_w: i32,
-    ed_content_h: i32,
     pad_x: i32,
-    pad_y: i32,
-    line_h: i32,
-    scroll_y: i32,
-    idx: u64,
-) {
-    let line_start = cache.line_starts[idx]
-    let line_end = cache.line_ends[idx]
-    let y = ed_content_y + pad_y + idx.to_i32() * line_h - scroll_y
-    if y + line_h <= ed_content_y || y >= ed_content_y + ed_content_h {
-        return
-    }
-    let fill_opt = fill_for_line(cache.fill_lines, cache.fill_colors, idx)
-    if fill_opt is .Some(fill) {
-        push_fill(mut f, ed_x + pad_x - 4, y, ed_w - pad_x * 2 + 8, line_h, argb_rgba(fill), 0u32, 0, 3)
-    }
-    let default_size: u32 = if raw { 14u32 } else { 15u32 }
-    if line_end <= line_start {
-        return
-    }
-    let ss = cache.line_span_start[idx]
-    let se = cache.line_span_end[idx]
-    let sts = cache.line_strike_start[idx]
-    let ste = cache.line_strike_end[idx]
-    let lks = cache.line_link_start[idx]
-    let lke = cache.line_link_end[idx]
+    archived: bool,
+    has_sel: bool,
+    sel_d0: u64,
+    sel_d1: u64,
+) needs { MlHost } {
+    let editor_bg = argb_rgb(c.editor_bg)
+    let selection_bg = argb_rgb(c.selection_bg)
+    let accent = argb_rgb(c.accent)
+    let border_strong = argb_rgb(c.border_strong)
+    let quote_rule = argb_rgb(c.quote_rule)
+    let text_muted = argb_rgb(c.text_muted)
 
+    // Line fill (code blocks / active quote fill from markdown).
+    match fill_for_line(cache.fill_lines, cache.fill_colors, row.logical_line) {
+        .Some(fill) => {
+            push_fill(mut f, ed_x + pad_x - 4, row_y, ed_w - pad_x * 2 + 8, row.h, argb_rgba(fill), 0u32, 0, 3)
+        }
+        .None => {}
+    }
+
+    // Blockquote bar + translucent row fill.
+    if row.quote_depth > 0u8 {
+        let qal: u32 = 0x14u32 << 24u32
+        push_fill(mut f, ed_x + pad_x, row_y, ed_w - pad_x * 2, row.h, (quote_rule & 0x00FFFFFFu32) | qal, 0u32, 0, 0)
+        let d: u8 = 0u8
+        while d < row.quote_depth {
+            let bx = ed_x + pad_x + d.to_i32() * 12
+            push_fill(mut f, bx, row_y, 3, row.h, quote_rule, 0u32, 0, 0)
+            d += 1u8
+        }
+    }
+
+    // Horizontal rule: crisp full-content-width 1px rect, no text.
+    if row.is_hr {
+        push_fill(mut f, ed_x + pad_x, row_y + row.h / 2, ed_w - pad_x * 2, 1, border_strong, 0u32, 0, 0)
+        return
+    }
+
+    // Task checkbox / list bullet vector geometry.
+    if row.marker_kind == 1u8 || row.marker_kind == 2u8 {
+        let checked = row.marker_kind == 2u8
+        let box_sz = 18i32
+        let bx = ed_x + pad_x + 2
+        let by = row_y + (row.h - box_sz) / 2
+        if checked {
+            push_fill(mut f, bx, by, box_sz, box_sz, accent, accent, 1, 4)
+            push_icon(mut f, ICON_CHECK, bx + 2, by + 2, 14, editor_bg)
+        } else {
+            let border_alpha: u32 = 0x8Cu32
+            let bcol = (text_muted & 0x00FFFFFFu32) | (border_alpha << 24u32)
+            push_fill(mut f, bx, by, box_sz, box_sz, 0u32, bcol, 1, 4)
+        }
+        if !archived {
+            let desired: u64 = if checked { 0u64 } else { 1u64 }
+            add_hit(mut f, bx, by, box_sz, box_sz, HIT_TOGGLE_TASK, row.marker_offset, desired, "", 0u8)
+        }
+    } else if row.marker_kind == 3u8 {
+        push_icon(mut f, ICON_BULLET, ed_x + pad_x + 2, row_y + (row.h - 14) / 2, 14, argb_rgb(c.list_marker))
+    }
+
+    if row.disp_end <= row.content_start {
+        return
+    }
     let bounds: Vec<u64> = []
-    bounds.push(line_start)
-    bounds.push(line_end)
-    let si = ss
-    while si < se {
-        let sp = cache.spans[si]
-        add_boundary(mut bounds, sp.start, line_start, line_end)
-        add_boundary(mut bounds, sp.end, line_start, line_end)
-        si += 1u64
-    }
-    let stri = sts
-    while stri < ste {
-        let sr = cache.strikes[stri]
-        add_boundary(mut bounds, sr.start, line_start, line_end)
-        add_boundary(mut bounds, sr.end, line_start, line_end)
-        stri += 1u64
-    }
-    let lki = lks
-    while lki < lke {
-        let lk = cache.links[lki]
-        add_boundary(mut bounds, lk.start, line_start, line_end)
-        add_boundary(mut bounds, lk.end, line_start, line_end)
-        lki += 1u64
-    }
-    sort_unique(mut bounds)
-
-    let x = ed_x + pad_x
+    collect_row_bounds(cache, row, mut bounds)
+    let x = ed_x + pad_x + row.content_x_offset
     let ci: u64 = 0u64
     while ci + 1u64 < bounds.len() {
         let a = bounds[ci]
@@ -1363,104 +2354,43 @@ priv fn render_editor_line(
         if b <= a {
             continue
         }
-        let color: Option<marklight.domain.Rgba> = .None
-        let bg: Option<marklight.domain.Rgba> = .None
-        let bold = false
-        let italic = false
-        let mono = false
-        let underline = false
-        let font_size: f64 = 0.0
-        let bg_radius: f64 = 0.0
-        let k = ss
-        while k < se {
-            let sp = cache.spans[k]
-            if sp.start <= a && a < sp.end {
-                match sp.color {
-                    .Some(col) => { color = .Some(col) }
-                    .None => {}
-                }
-                match sp.bg {
-                    .Some(bgc) => { bg = .Some(bgc) }
-                    .None => {}
-                }
-                if sp.bold { bold = true }
-                if sp.italic { italic = true }
-                if sp.mono { mono = true }
-                if sp.underline { underline = true }
-                if sp.font_size > font_size { font_size = sp.font_size }
-                if sp.bg_radius > bg_radius { bg_radius = sp.bg_radius }
-            }
-            k += 1u64
-        }
-        let strike = false
-        let sk = sts
-        while sk < ste {
-            let sr = cache.strikes[sk]
-            if sr.start <= a && a < sr.end {
-                strike = true
-            }
-            sk += 1u64
-        }
-        let link_url: Option<str> = .None
-        let lk2 = lks
-        while lk2 < lke {
-            let lk = cache.links[lk2]
-            if lk.start <= a && a < lk.end {
-                link_url = .Some(lk.url.clone())
-            }
-            lk2 += 1u64
-        }
-        let sz: u32 = if font_size > 0.0 { font_size.to_u32() } else { default_size }
-        let face: u32 = if mono {
-            FACE_MONO
-        } else if bold {
-            FACE_BOLD
-        } else if italic {
-            FACE_ITALIC
-        } else {
-            FACE_REGULAR
-        }
+        let st = resolve_row_style(cache, c, row.logical_line, a, row.font_size)
         let chunk = cache.disp[a..b].clone()
-        let w_px = text_width(chunk, sz, face)
-        let fg = match color {
-            .Some(col) => argb_rgba(col),
-            .None => argb_rgb(c.text_primary),
-        }
-        if strike {
-            fg = argb_rgb(c.text_muted)
-        }
-        if link_url is .Some(url) {
-            if !url.starts_with("task:") {
-                fg = argb_rgb(c.accent)
-            }
-        }
-        if bg is .Some(bgc) {
-            let br: i32 = if bg_radius > 0.0 { bg_radius.to_i32() } else { 0 }
-            push_fill(mut f, x, y + 2, w_px + 2, line_h - 4, argb_rgba(bgc), 0u32, 0, br)
-        }
-        if underline {
-            push_fill(mut f, x, y + line_h - 6, w_px, 1, argb_rgb(c.accent), 0u32, 0, 0)
-        }
-        let ty = y + (line_h - sz.to_i32()) / 2
-        push_text(mut f, x, ty, chunk, sz, face, fg)
-        if link_url is .Some(url_v) {
-            let url = url_v.clone()
-            if parse_marker_offset(url.clone()) is .Some(off) {
-                let tm_opt = marklight.markdown.task_checkbox_at_byte(state.tabs[tab_idx].buffer.text, off)
-                let desired: bool = match tm_opt {
-                    .Some(tm) => tm.checked,
-                    .None => true,
+        let w_px = measure_text(host, chunk.clone(), st.sz, st.face)
+        // Selection highlight behind the chunk.
+        if has_sel && sel_d1 > a && sel_d0 < b {
+            let sa = if sel_d0 > a { sel_d0 } else { a }
+            let sb = if sel_d1 < b { sel_d1 } else { b }
+            if sb > sa {
+                let off0 = if sa > a {
+                    measure_text(host, cache.disp[a..sa].clone(), st.sz, st.face)
+                } else {
+                    0
                 }
-                add_hit(mut f, x, y + 2, w_px + 2, line_h - 4, HIT_TOGGLE_TASK, off, if desired { 1u64 } else { 0u64 }, "", 0u8)
-            } else {
-                add_hit(mut f, x, y + 2, w_px + 2, line_h - 4, HIT_OPEN_LINK, 0u64, 0u64, url, 0u8)
+                let off1 = measure_text(host, cache.disp[sa..sb].clone(), st.sz, st.face)
+                push_fill(mut f, x + off0, row_y + 2, off1, row.h - 4, selection_bg, 0u32, 0, 2)
             }
+        }
+        match st.bg {
+            .Some(bgc) => {
+                push_fill(mut f, x, row_y + 2, w_px + 2, row.h - 4, argb_rgba(bgc), 0u32, 0, st.bg_radius)
+            }
+            .None => {}
+        }
+        if st.underline {
+            let uy = row_y + (row.h + st.sz.to_i32()) / 2 + 1
+            push_fill(mut f, x, uy, w_px, 1, accent, 0u32, 0, 0)
+        }
+        let ty = row_y + (row.h - st.sz.to_i32()) / 2
+        push_text(mut f, x, ty, chunk, st.sz, st.face, st.fg)
+        if st.link_url != "" && !st.is_task_link {
+            add_hit(mut f, x, row_y + 2, w_px, row.h - 4, HIT_OPEN_LINK, 0u64, 0u64, st.link_url.clone(), 0u8)
         }
         x += w_px
     }
 }
 
-priv fn render_editor(mut f: UiFrame, cache: DecorCache, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) {
+priv fn render_editor(mut f: UiFrame, host: u64, cache: DecorCache, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) needs { MlHost } {
     let x0 = if state.config.sidebar_collapsed { 0 } else { SIDEBAR_W }
     let y0 = TAB_BAR_H
     let w = lay.width - x0
@@ -1473,7 +2403,7 @@ priv fn render_editor(mut f: UiFrame, cache: DecorCache, state: marklight.domain
     lay.ed_content_h = h
     lay.ed_pad_x = 36
     lay.ed_pad_y = 18
-    lay.ed_line_h = 32
+    lay.ed_line_h = 26
     lay.ed_line_count = 0u64
     if w <= 0 || h <= 0 {
         return
@@ -1481,7 +2411,7 @@ priv fn render_editor(mut f: UiFrame, cache: DecorCache, state: marklight.domain
     push_fill(mut f, x0, y0, w, h, argb_rgb(c.editor_bg), 0u32, 0, 0)
     let ai = active_tab_index(state)
     if ai is .None {
-        push_text(mut f, x0 + 30, y0 + 40, "No note open — press Ctrl+N to create a new note", 15u32, FACE_REGULAR, argb_rgb(c.text_muted))
+        push_text(mut f, x0 + 30, y0 + 40, "No note open - press Ctrl+N to create a new note", 15.0f32, FACE_REGULAR, argb_rgb(c.text_muted))
         return
     }
     let .Some(aiu) = ai else { return }
@@ -1492,29 +2422,31 @@ priv fn render_editor(mut f: UiFrame, cache: DecorCache, state: marklight.domain
     let content_h = h
     if archived {
         push_fill(mut f, x0, y0, w, BANNER_H, argb_rgb(c.sidebar_bg), argb_rgb(c.archived_badge), 1, 0)
-        push_text(mut f, x0 + 18, y0 + 11, "Archived note — restore to edit", 13u32, FACE_REGULAR, argb_rgb(c.archived_badge))
-        button_box(mut f, x0 + w - 94, y0 + 6, 78, 26, "Restore", 12u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), argb_rgb(c.text_primary), argb_rgb(c.border), us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id.clone(), 0u8)
+        push_text(mut f, x0 + 18, y0 + 11, "Archived note - restore to edit", 13.0f32, FACE_REGULAR, argb_rgb(c.archived_badge))
+        let rb_hov = hover_match(lay, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id.clone())
+        button_box(mut f, host, x0 + w - 94, y0 + 6, 78, 26, "Restore", 12.0f32, FACE_REGULAR, if rb_hov { argb_rgb(c.hover_bg) } else { argb_rgb(c.sidebar_bg) }, argb_rgb(c.text_primary), argb_rgb(c.border), us.control_border, us.control_radius, HIT_RESTORE_NOTE, 0u64, 0u64, tab_id.clone(), 0u8)
         content_y = y0 + BANNER_H
         content_h = h - BANNER_H
     }
     lay.ed_content_y = content_y
     lay.ed_content_h = content_h
     let raw = mode is marklight.domain.ViewMode.Raw
-    let line_h: i32 = if raw { 24 } else { 32 }
     let pad_x: i32 = 36
     let pad_y: i32 = 18
     lay.ed_pad_x = pad_x
     lay.ed_pad_y = pad_y
-    lay.ed_line_h = line_h
     if !cache.valid {
         return
     }
-    let total = cache.line_starts.len()
+    let total = cache.rows.len()
     lay.ed_line_count = total
-    if !archived && (raw || (mode is marklight.domain.ViewMode.Preview)) {
+    if total > 0u64 {
+        lay.ed_line_h = cache.rows[0].h
+    }
+    if !archived {
         add_hit(mut f, x0, content_y, w, content_h, HIT_FOCUS_EDITOR, 0u64, 0u64, "", 0u8)
     }
-    let max_scroll = pad_y * 2 + total.to_i32() * line_h - content_h
+    let max_scroll = pad_y * 2 + cache.rows_height - content_h
     if max_scroll < 0 {
         max_scroll = 0
     }
@@ -1524,63 +2456,58 @@ priv fn render_editor(mut f: UiFrame, cache: DecorCache, state: marklight.domain
     if lay.scroll_y < 0 {
         lay.scroll_y = 0
     }
-    if raw && state.tabs[aiu].buffer.text.len() == 0u64 {
-        push_text(mut f, x0 + pad_x, content_y + pad_y, "Write Markdown...", 14u32, FACE_MONO, argb_rgb(c.text_muted))
-    }
-    let total_i = total.to_i64()
-    let first_i: i64 = (lay.scroll_y / line_h).to_i64()
-    if first_i < 0i64 {
-        first_i = 0i64
-    }
-    if first_i > total_i {
-        first_i = total_i
-    }
-    let last_i: i64 = first_i + (content_h / line_h).to_i64() + 2i64
-    if last_i > total_i {
-        last_i = total_i
-    }
-    f.total_lines = total
-    if last_i > first_i {
-        f.visible_lines_rendered = (last_i - first_i).to_u64()
-    } else {
-        f.visible_lines_rendered = 0u64
-    }
-    push_clip(mut f, x0, content_y, w, content_h)
-    let li = first_i
-    while li < last_i {
-        render_editor_line(
-            mut f, cache, state, aiu, c, us, raw,
-            x0, content_y, w, content_h, pad_x, pad_y, line_h, lay.scroll_y, li.to_u64(),
-        )
-        li += 1i64
-    }
-    // Caret in Raw/Preview when focused.
-    if !archived && lay.editor_focused && (raw || (mode is marklight.domain.ViewMode.Preview)) && total > 0u64 {
-        let caret = state.tabs[aiu].buffer.cursor_end
-        let cl: u64 = 0u64
-        while cl + 1u64 < total && cache.line_starts[cl + 1u64] <= caret {
-            cl += 1u64
+    if state.tabs[aiu].buffer.text.len() == 0u64 {
+        if raw {
+            push_text(mut f, x0 + pad_x, content_y + pad_y, "Write Markdown...", 14.0f32, FACE_MONO, argb_rgb(c.text_muted))
+        } else if mode is marklight.domain.ViewMode.Read {
+            push_text(mut f, x0 + pad_x, content_y + pad_y, "The note is empty.", 15.5f32, FACE_REGULAR, argb_rgb(c.text_muted))
+        } else {
+            push_text(mut f, x0 + pad_x, content_y + pad_y, "Start writing...", 15.5f32, FACE_REGULAR, argb_rgb(c.text_muted))
         }
-        let ls = cache.line_starts[cl]
-        let le = cache.line_ends[cl]
-        let ce = caret
-        if ce > le { ce = le }
-        if ce < ls { ce = ls }
-        let prefix = cache.disp[ls..ce].clone()
-        let cx = x0 + pad_x + text_width(prefix, if raw { 14u32 } else { 15u32 }, FACE_REGULAR)
-        let cy = content_y + pad_y + cl.to_i32() * line_h - lay.scroll_y
-        if cy + line_h > content_y && cy < content_y + content_h {
-            push_fill(mut f, cx, cy + 3, 1, line_h - 6, argb_rgb(c.accent), 0u32, 0, 0)
+    }
+    let first = first_visible_row(cache, lay.scroll_y, pad_y)
+    let (sel_d0, sel_d1, has_sel) = selection_display_range(cache, state.tabs[aiu].buffer)
+    f.total_lines = total
+    push_clip(mut f, x0, content_y, w, content_h)
+    let rendered: u64 = 0u64
+    let li = first
+    while li < total {
+        let row = cache.rows[li]
+        let row_y = content_y + pad_y + row.y - lay.scroll_y
+        if row_y >= content_y + content_h {
+            break
+        }
+        render_editor_row(mut f, host, cache, c, us, raw, row, row_y, x0, w, pad_x, archived, has_sel, sel_d0, sel_d1)
+        rendered += 1u64
+        li += 1u64
+    }
+    f.visible_lines_rendered = rendered
+    // Caret (2px accent bar) using the row's real measured glyph metrics.
+    if !archived && lay.focus == FOCUS_EDITOR && total > 0u64 {
+        let caret_model = state.tabs[aiu].buffer.cursor_end
+        let caret_disp = model_to_display(cache.segs.clone(), cache.disp.clone(), caret_model)
+        let cri = row_index_for_disp(cache, caret_disp)
+        let crow = cache.rows[cri]
+        let row_y = content_y + pad_y + crow.y - lay.scroll_y
+        if row_y + crow.h > content_y && row_y < content_y + content_h {
+            let ox = row_x_for_disp(host, cache, c, crow, caret_disp)
+            let cx = x0 + pad_x + ox
+            let ch = crow.font_size.to_i32() + 4
+            if ch > crow.h - 2 { ch = crow.h - 2 }
+            if ch < 12 { ch = 12 }
+            let cy = row_y + (crow.h - ch) / 2
+            push_fill(mut f, cx - 1, cy, 2, ch, argb_rgb(c.accent), 0u32, 0, 1)
         }
     }
     push_clip_pop(mut f)
+    draw_scrollbar(mut f, x0 + w - 9, content_y + 4, 4, content_h - 8, lay.scroll_y, max_scroll, argb_rgb(c.border), argb_rgb(c.text_muted))
 }
 
 // ---------------------------------------------------------------------------
 // Toast rendering
 // ---------------------------------------------------------------------------
 
-priv fn render_toast(mut f: UiFrame, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) {
+priv fn render_toast(mut f: UiFrame, host: u64, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) needs { MlHost } {
     let message = match state.status {
         .Some(m) => m,
         .None => return,
@@ -1591,7 +2518,7 @@ priv fn render_toast(mut f: UiFrame, state: marklight.domain.AppState, c: markli
         argb_rgb(c.danger)
     }
     let text = message.text.clone()
-    let card_w = 72 + text_width(text.clone(), 13u32, FACE_REGULAR)
+    let card_w = 96 + measure_text(host, text.clone(), 13.0f32, FACE_REGULAR)
     if card_w > 460 {
         card_w = 460
     }
@@ -1603,16 +2530,90 @@ priv fn render_toast(mut f: UiFrame, state: marklight.domain.AppState, c: markli
     let y = lay.height - 18 - card_h
     push_fill(mut f, x, y, card_w, card_h, argb_rgb(c.sidebar_bg), accent, us.control_border, us.group_radius)
     push_clip(mut f, x + 6, y, card_w - 70, card_h)
-    push_text(mut f, x + 12, y + 11, text, 13u32, FACE_REGULAR, argb_rgb(c.text_primary))
+    push_text(mut f, x + 12, y + 11, text, 13.0f32, FACE_REGULAR, argb_rgb(c.text_primary))
     push_clip_pop(mut f)
-    button_box(mut f, x + card_w - 60, y + 8, 52, 24, "Dismiss", 11u32, FACE_REGULAR, argb_rgb(c.sidebar_bg), argb_rgb(c.text_primary), argb_rgb(c.border), us.control_border, us.control_radius, HIT_DISMISS_STATUS, 0u64, 0u64, "", 0u8)
+    let dhov = hover_match(lay, HIT_DISMISS_STATUS, 0u64, 0u64, "")
+    let dw = 52i32
+    button_box(mut f, host, x + card_w - 60, y + 8, dw, 24, "Dismiss", 11.0f32, FACE_REGULAR, if dhov { argb_rgb(c.hover_bg) } else { argb_rgb(c.sidebar_bg) }, argb_rgb(c.text_primary), argb_rgb(c.border), us.control_border, us.control_radius, HIT_DISMISS_STATUS, 0u64, 0u64, "", 0u8)
 }
 
 // ---------------------------------------------------------------------------
-// Overlay rendering (Settings / Rename)
+// Overlay rendering (Settings / Rename) and shared single-line text field
 // ---------------------------------------------------------------------------
 
-priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) {
+priv fn input_caret_x(host: u64, buf: marklight.domain.TextBuffer, size: f32) -> i32 needs { MlHost } {
+    let caret = buf.cursor_end
+    let prefix = buf.text[0..caret].clone()
+    measure_text(host, prefix, size, FACE_REGULAR)
+}
+
+priv fn render_text_field(
+    mut f: UiFrame,
+    host: u64,
+    buf: marklight.domain.TextBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    size: f32,
+    c: marklight.domain.ThemeColors,
+    us: UiStyle,
+    focused: bool,
+    prev_scroll: i32,
+) -> i32 needs { MlHost } {
+    let editor_bg = argb_rgb(c.editor_bg)
+    let border_strong = argb_rgb(c.border_strong)
+    let primary = argb_rgb(c.text_primary)
+    let selection_bg = argb_rgb(c.selection_bg)
+    let accent = argb_rgb(c.accent)
+    push_fill(mut f, x, y, w, h, editor_bg, border_strong, us.control_border, us.control_radius)
+    let text = buf.text.clone()
+    let total_w = measure_text(host, text.clone(), size, FACE_REGULAR)
+    let caret_x_all = input_caret_x(host, buf, size)
+    let inner_w = w - 16
+    if inner_w < 8 {
+        return 0
+    }
+    let scroll = prev_scroll
+    if scroll > total_w - inner_w + 8 && focused {
+        scroll = total_w - inner_w + 8
+    }
+    if scroll < 0 {
+        scroll = 0
+    }
+    if focused {
+        if caret_x_all - scroll > inner_w - 2 {
+            scroll = caret_x_all - (inner_w - 2)
+        }
+        if caret_x_all - scroll < 2 {
+            scroll = caret_x_all - 2
+        }
+        if scroll < 0 { scroll = 0 }
+    }
+    let tx = x + 9 - scroll
+    let ty = y + (h - size.to_i32()) / 2
+    push_clip(mut f, x + 6, y + 3, w - 12, h - 6)
+    if buf.cursor_start != buf.cursor_end {
+        let a = buf.cursor_start
+        let b = buf.cursor_end
+        let s0 = if a < b { a } else { b }
+        let s1 = if a < b { b } else { a }
+        let x0 = measure_text(host, text[0..s0].clone(), size, FACE_REGULAR)
+        let x1 = measure_text(host, text[0..s1].clone(), size, FACE_REGULAR)
+        push_fill(mut f, tx + x0, y + 4, x1 - x0, h - 8, selection_bg, 0u32, 0, 2)
+    }
+    push_text(mut f, tx, ty, text, size, FACE_REGULAR, primary)
+    if focused {
+        let cx = tx + caret_x_all
+        if cx >= x + 4 && cx <= x + w - 2 {
+            push_fill(mut f, cx, y + 6, 2, h - 12, accent, 0u32, 0, 1)
+        }
+    }
+    push_clip_pop(mut f)
+    scroll
+}
+
+priv fn render_overlay(mut f: UiFrame, host: u64, state: marklight.domain.AppState, c: marklight.domain.ThemeColors, us: UiStyle, mut lay: UiLayout) needs { MlHost } {
     if state.overlay is marklight.domain.Overlay.None {
         return
     }
@@ -1625,6 +2626,7 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
     let strong = argb_rgb(c.text_strong)
     let accent = argb_rgb(c.accent)
     let danger = argb_rgb(c.danger)
+    let hover_bg = argb_rgb(c.hover_bg)
     let panel_border = argb_rgb(us.panel_border_color)
 
     push_fill(mut f, 0, 0, lay.width, lay.height, argb_black(140u8), 0u32, 0, 0)
@@ -1636,17 +2638,20 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
         let px = (lay.width - pw) / 2
         let py = (lay.height - ph) / 2
         push_fill(mut f, px, py, pw, ph, bg, panel_border, us.popup_border, us.panel_radius)
-        push_text(mut f, px + 20, py + 16, "Rename note", 15u32, FACE_BOLD, strong)
+        push_text(mut f, px + 20, py + 16, "Rename note", 15.0f32, FACE_BOLD, strong)
         let ix = px + 20
         let iw = pw - 40
-        push_fill(mut f, ix, py + 50, iw, 34, editor_bg, border_strong, us.control_border, us.control_radius)
+        let rsc = render_text_field(mut f, host, state.rename_input, ix, py + 50, iw, 34, 14.0f32, c, us, lay.focus == FOCUS_RENAME, lay.input_scroll)
+        if lay.focus == FOCUS_RENAME {
+            lay.input_x = ix
+            lay.input_y = py + 50
+            lay.input_w = iw
+            lay.input_scroll = rsc
+        }
         add_hit(mut f, ix, py + 50, iw, 34, HIT_FOCUS_INPUT, 0u64, 0u64, "", 1u8)
-        push_clip(mut f, ix + 8, py + 54, iw - 16, 26)
-        push_text(mut f, ix + 9, py + 58, state.rename_input.text.clone(), 14u32, FACE_REGULAR, primary)
-        push_clip_pop(mut f)
         match state.overlay_error {
             .Some(err) => {
-                push_text(mut f, ix, py + 94, err.clone(), 12u32, FACE_REGULAR, danger)
+                push_text(mut f, ix, py + 94, err.clone(), 12.0f32, FACE_REGULAR, danger)
             }
             .None => {}
         }
@@ -1654,16 +2659,23 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
         let cancel_w = 78i32
         let confirm_x = px + pw - 20 - confirm_w
         let cancel_x = confirm_x - 8 - cancel_w
-        button_box(mut f, cancel_x, py + 154, cancel_w, 32, "Cancel", 13u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_CANCEL_OVERLAY, 0u64, 0u64, "", 1u8)
-        button_box(mut f, confirm_x, py + 154, confirm_w, 32, "Rename", 13u32, FACE_BOLD, accent, editor_bg, accent, 0, us.control_radius, HIT_COMMIT_RENAME, 0u64, 0u64, "", 1u8)
+        let chov = hover_match(lay, HIT_CANCEL_OVERLAY, 0u64, 0u64, "")
+        let rhov = hover_match(lay, HIT_COMMIT_RENAME, 0u64, 0u64, "")
+        button_box(mut f, host, cancel_x, py + 154, cancel_w, 32, "Cancel", 13.0f32, FACE_REGULAR, if chov { hover_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_CANCEL_OVERLAY, 0u64, 0u64, "", 1u8)
+        button_box(mut f, host, confirm_x, py + 154, confirm_w, 32, "Rename", 13.0f32, FACE_BOLD, if rhov { selection_u32(us, c) } else { accent }, editor_bg, accent, 0, us.control_radius, HIT_COMMIT_RENAME, 0u64, 0u64, "", 1u8)
         return
     }
 
     // Settings overlay.
     let pw = 560i32
+    let max_w_panel = lay.width - 24
+    if max_w_panel > 0 && pw > max_w_panel {
+        pw = max_w_panel
+    }
+    if pw < 320 { pw = 320 }
     let ph = 620i32
-    if lay.height - 48 < ph {
-        ph = lay.height - 48
+    if lay.height - 24 < ph {
+        ph = lay.height - 24
     }
     if ph < 200 {
         ph = 200
@@ -1674,34 +2686,45 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
     let ix = px + 20
     let iw = pw - 40
     let y = py + 16
-    push_text(mut f, ix, y + 7, "Settings", 16u32, FACE_BOLD, strong)
-    let close_x = ix + iw - 58
-    let rt_x = close_x - 6 - 104
-    let rn_x = rt_x - 6 - 96
-    button_box(mut f, rn_x, y, 96, 28, "Reload notes", 11u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_RELOAD_NOTES, 0u64, 0u64, "", 1u8)
-    button_box(mut f, rt_x, y, 104, 28, "Reload themes", 11u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_RELOAD_THEMES, 0u64, 0u64, "", 1u8)
-    button_box(mut f, close_x, y, 58, 28, "Close", 12u32, FACE_REGULAR, bg, primary, border, us.control_border, us.control_radius, HIT_CANCEL_OVERLAY, 0u64, 0u64, "", 1u8)
-    y += 36
+    push_text(mut f, ix, y + 7, "Settings", 16.0f32, FACE_BOLD, strong)
+    let close_w = measure_text(host, "Close", 12.0f32, FACE_REGULAR) + 24
+    let rt_w = measure_text(host, "Reload themes", 11.0f32, FACE_REGULAR) + 24
+    let rn_w = measure_text(host, "Reload notes", 11.0f32, FACE_REGULAR) + 24
+    let close_x = ix + iw - close_w
+    let rt_x = close_x - 6 - rt_w
+    let rn_x = rt_x - 6 - rn_w
+    let rnh = hover_match(lay, HIT_RELOAD_NOTES, 0u64, 0u64, "")
+    let rth = hover_match(lay, HIT_RELOAD_THEMES, 0u64, 0u64, "")
+    let clh = hover_match(lay, HIT_CANCEL_OVERLAY, 0u64, 0u64, "")
+    button_box(mut f, host, rn_x, y, rn_w, 28, "Reload notes", 11.0f32, FACE_REGULAR, if rnh { hover_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_RELOAD_NOTES, 0u64, 0u64, "", 1u8)
+    button_box(mut f, host, rt_x, y, rt_w, 28, "Reload themes", 11.0f32, FACE_REGULAR, if rth { hover_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_RELOAD_THEMES, 0u64, 0u64, "", 1u8)
+    button_box(mut f, host, close_x, y, close_w, 28, "Close", 12.0f32, FACE_REGULAR, if clh { hover_bg } else { bg }, primary, border, us.control_border, us.control_radius, HIT_CANCEL_OVERLAY, 0u64, 0u64, "", 1u8)
+    let yy = py + 52
     match state.overlay_error {
         .Some(err) => {
-            push_text(mut f, ix, y, err.clone(), 12u32, FACE_REGULAR, danger)
-            y += 20
+            push_text(mut f, ix, yy, err.clone(), 12.0f32, FACE_REGULAR, danger)
+            yy += 20
         }
         .None => {}
     }
-    push_text(mut f, ix, y, "Base folder", 13u32, FACE_REGULAR, primary)
-    y += 20
-    let field_w = iw - 76
-    push_fill(mut f, ix, y, field_w, 32, editor_bg, border_strong, us.control_border, us.control_radius)
-    add_hit(mut f, ix, y, field_w, 32, HIT_FOCUS_INPUT, 0u64, 0u64, "", 1u8)
-    push_clip(mut f, ix + 8, y + 3, field_w - 16, 26)
-    push_text(mut f, ix + 9, y + 8, state.base_dir_input.text.clone(), 13u32, FACE_REGULAR, primary)
-    push_clip_pop(mut f)
-    button_box(mut f, ix + iw - 68, y, 68, 32, "Apply", 12u32, FACE_BOLD, accent, editor_bg, accent, 0, us.control_radius, HIT_APPLY_BASE_DIR, 0u64, 0u64, "", 1u8)
-    y += 38
-    push_text(mut f, ix, y, "Default: ~/Documents/Marklight", 11u32, FACE_REGULAR, muted)
-    y += 24
-    push_text(mut f, ix, y + 6, "Default mode", 13u32, FACE_REGULAR, primary)
+    push_text(mut f, ix, yy, "Base folder", 13.0f32, FACE_REGULAR, primary)
+    yy += 20
+    let apply_w = measure_text(host, "Apply", 12.0f32, FACE_BOLD) + 26
+    let field_w = iw - apply_w - 8
+    let bsc = render_text_field(mut f, host, state.base_dir_input, ix, yy, field_w, 32, 13.0f32, c, us, lay.focus == FOCUS_BASE_DIR, lay.input_scroll)
+    if lay.focus == FOCUS_BASE_DIR {
+        lay.input_x = ix
+        lay.input_y = yy
+        lay.input_w = field_w
+        lay.input_scroll = bsc
+    }
+    add_hit(mut f, ix, yy, field_w, 32, HIT_FOCUS_INPUT, 0u64, 0u64, "", 1u8)
+    let aph = hover_match(lay, HIT_APPLY_BASE_DIR, 0u64, 0u64, "")
+    button_box(mut f, host, ix + iw - apply_w, yy, apply_w, 32, "Apply", 12.0f32, FACE_BOLD, if aph { selection_u32(us, c) } else { accent }, editor_bg, accent, 0, us.control_radius, HIT_APPLY_BASE_DIR, 0u64, 0u64, "", 1u8)
+    yy += 38
+    push_text(mut f, ix, yy, "Default: ~/Documents/Marklight", 11.0f32, FACE_REGULAR, muted)
+    yy += 24
+    push_text(mut f, ix, yy + 6, "Default mode", 13.0f32, FACE_REGULAR, primary)
     let modes = [marklight.domain.ViewMode.Raw, marklight.domain.ViewMode.Preview, marklight.domain.ViewMode.Read]
     let labels = ["Raw", "Preview", "Read"]
     let mi: u64 = 0u64
@@ -1709,19 +2732,18 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
         let m = modes[mi]
         let selected = state.config.default_mode == m
         let bx = ix + 110 + mi.to_i32() * 66
-        let bbg = if selected { argb_rgb(c.selection_bg) } else { bg }
-        button_box(mut f, bx, y, 62, 28, labels[mi], 12u32, FACE_REGULAR, bbg, primary, border, us.control_border, us.control_radius, HIT_SET_DEFAULT_MODE, mi, 0u64, "", 1u8)
+        let hov = hover_match(lay, HIT_SET_DEFAULT_MODE, mi, 0u64, "")
+        let bbg = if selected { argb_rgb(c.selection_bg) } else if hov { hover_bg } else { bg }
+        button_box(mut f, host, bx, yy, 62, 28, labels[mi], 12.0f32, FACE_REGULAR, bbg, primary, border, us.control_border, us.control_radius, HIT_SET_DEFAULT_MODE, mi, 0u64, "", 1u8)
         mi += 1u64
     }
-    y += 36
-    push_text(mut f, ix, y, "Theme (Base16 / Omarchy)", 13u32, FACE_REGULAR, primary)
-    y += 22
-    let theme_h = py + ph - 34 - y
-    if theme_h < 40 {
-        theme_h = 40
-    }
+    yy += 36
+    push_text(mut f, ix, yy, "Theme (Base16 / Omarchy)", 13.0f32, FACE_REGULAR, primary)
+    yy += 22
+    let theme_h = py + ph - 34 - yy
+    if theme_h < 0 { theme_h = 0 }
     lay.theme_x = ix
-    lay.theme_y = y
+    lay.theme_y = yy
     lay.theme_w = iw
     lay.theme_h = theme_h
     let stride = 40i32
@@ -1737,39 +2759,45 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
         lay.theme_scroll = 0
     }
     let swatches = [0u64, 5u64, 10u64, 13u64, 14u64]
-    push_clip(mut f, ix, y, iw, theme_h)
-    let first: i64 = (lay.theme_scroll / stride).to_i64()
-    let last_n = state.themes.len().to_i64()
-    let last_i: i64 = first + (theme_h / stride).to_i64() + 2i64
-    if last_i > last_n {
-        last_i = last_n
-    }
-    let ti: i64 = first
-    while ti < last_i {
-        if ti >= 0i64 {
-            let tiu = ti.to_u64()
-            let row_y = y + ti.to_i32() * stride - lay.theme_scroll
-            let id = state.themes[tiu].id.clone()
-            let name = state.themes[tiu].name.clone()
-            let active = state.theme.id == id
-            let card_border = if active { selection_u32(us, c) } else { border }
-            push_fill(mut f, ix, row_y, iw, 36, bg, card_border, us.control_border, us.card_radius)
-            let palette = state.themes[tiu].palette
-            let si: u64 = 0u64
-            while si < 5u64 {
-                let sw = palette[swatches[si]]
-                push_fill(mut f, ix + 8 + si.to_i32() * 18, row_y + 11, 14, 14, argb_rgb(sw), 0u32, 0, 3)
-                si += 1u64
-            }
-            push_text(mut f, ix + 106, row_y + 9, name, 13u32, FACE_REGULAR, primary)
-            if active {
-                push_text(mut f, ix + iw - 24, row_y + 9, "✓", 13u32, FACE_BOLD, accent)
-            }
-            add_hit(mut f, ix, row_y, iw, 36, HIT_SELECT_THEME, 0u64, 0u64, id, 1u8)
+    if theme_h > 0 {
+        push_clip(mut f, ix, yy, iw, theme_h)
+        let first: i64 = (lay.theme_scroll / stride).to_i64()
+        let last_n = state.themes.len().to_i64()
+        let last_i: i64 = first + (theme_h / stride).to_i64() + 2i64
+        if last_i > last_n {
+            last_i = last_n
         }
-        ti += 1i64
+        let ti: i64 = first
+        while ti < last_i {
+            if ti >= 0i64 {
+                let tiu = ti.to_u64()
+                let row_y = yy + ti.to_i32() * stride - lay.theme_scroll
+                let id = state.themes[tiu].id.clone()
+                let name = state.themes[tiu].name.clone()
+                let active = state.theme.id == id
+                let hov = hover_arg_match(lay, HIT_SELECT_THEME, id.clone())
+                let card_border = if active { selection_u32(us, c) } else { border }
+                let card_bg = if hov && !active { hover_bg } else { bg }
+                push_fill(mut f, ix, row_y, iw, 36, card_bg, card_border, us.control_border, us.card_radius)
+                let palette = state.themes[tiu].palette
+                let si: u64 = 0u64
+                while si < 5u64 {
+                    let sw = palette[swatches[si]]
+                    push_fill(mut f, ix + 8 + si.to_i32() * 18, row_y + 11, 14, 14, argb_rgb(sw), 0u32, 0, 3)
+                    si += 1u64
+                }
+                let (nm, _) = truncate_to_width(host, name, 13.0f32, FACE_REGULAR, iw - 116 - 28)
+                push_text(mut f, ix + 106, row_y + 9, nm, 13.0f32, FACE_REGULAR, primary)
+                if active {
+                    push_icon(mut f, ICON_CHECK, ix + iw - 26, row_y + 10, 15, accent)
+                }
+                add_hit(mut f, ix, row_y, iw, 36, HIT_SELECT_THEME, 0u64, 0u64, id, 1u8)
+            }
+            ti += 1i64
+        }
+        push_clip_pop(mut f)
+        draw_scrollbar(mut f, ix + iw - 8, yy + 2, 4, theme_h - 4, lay.theme_scroll, max_scroll, border, muted)
     }
-    push_clip_pop(mut f)
     let omarchy_info = match state.omarchy_snapshot {
         .Some(snap) => if snap.definition.id == state.theme.id {
             "Following Omarchy. Choose another theme to opt out."
@@ -1779,36 +2807,67 @@ priv fn render_overlay(mut f: UiFrame, state: marklight.domain.AppState, c: mark
         .None => "Add Base16 YAML files to ~/.config/marklight/themes/",
     }
     let info_y = py + ph - 26
-    push_text(mut f, ix, info_y, omarchy_info, 11u32, FACE_REGULAR, muted)
+    let (info, _) = truncate_to_width(host, omarchy_info, 11.0f32, FACE_REGULAR, iw)
+    push_text(mut f, ix, info_y, info, 11.0f32, FACE_REGULAR, muted)
 }
 
 // ---------------------------------------------------------------------------
 // Root render
 // ---------------------------------------------------------------------------
 
-pub fn render_frame(mut session: UiSession, state: marklight.domain.AppState, width: i32, height: i32) {
+pub fn render_frame(mut session: UiSession, state: marklight.domain.AppState, width: i32, height: i32) needs { MlHost } {
     session.layout.width = width
     session.layout.height = height
+    let host = session.host_handle
+    let ov = state.overlay
+    if ov is marklight.domain.Overlay.Rename {
+        session.layout.focus = FOCUS_RENAME
+        session.layout.focus_field = 1u8
+    } else if ov is marklight.domain.Overlay.Settings {
+        session.layout.focus = FOCUS_BASE_DIR
+        session.layout.focus_field = 1u8
+    } else {
+        session.layout.focus_field = 0u8
+        let f0 = session.layout.focus
+        let ai_focus = active_tab_index(state)
+        if ai_focus is .Some(afi) {
+            let ahash = str_hash(state.tabs[afi].id.clone())
+            if ahash != session.layout.last_active_hash {
+                session.layout.last_active_hash = ahash
+                session.layout.focus = FOCUS_EDITOR
+            } else if f0 == FOCUS_RENAME || f0 == FOCUS_BASE_DIR || (f0 == FOCUS_NONE && session.frame_count == 0u64) {
+                session.layout.focus = FOCUS_EDITOR
+            }
+        } else {
+            session.layout.last_active_hash = 0u64
+            if session.layout.focus == FOCUS_EDITOR || session.layout.focus == FOCUS_RENAME || session.layout.focus == FOCUS_BASE_DIR {
+                session.layout.focus = FOCUS_NONE
+            }
+        }
+    }
+    let side_w = if state.config.sidebar_collapsed { 0 } else { SIDEBAR_W }
+    let ed_w = width - side_w
     let ai = active_tab_index(state)
     if ai is .Some(aiu) {
         let mode = state.tabs[aiu].mode
-        let _ = ensure_cache(mut session.cache, state, aiu, mode)
+        let _ = ensure_cache(mut session.cache, state, aiu, mode, host, ed_w)
     } else {
         session.cache.valid = false
     }
     session.frame.ops.clear()
     session.frame.hits.clear()
+    session.frame.clips.clear()
     session.frame.visible_lines_rendered = 0u64
     session.frame.total_lines = 0u64
     let c = state.theme_colors
     let us = ui_style(state)
     let lay = session.layout
     push_fill(mut session.frame, 0, 0, width, height, argb_rgb(c.editor_bg), 0u32, 0, 0)
-    render_sidebar(mut session.frame, state, c, us, mut lay)
-    render_tabs(mut session.frame, state, c, us, mut lay)
-    render_editor(mut session.frame, session.cache, state, c, us, mut lay)
-    render_toast(mut session.frame, state, c, us, mut lay)
-    render_overlay(mut session.frame, state, c, us, mut lay)
+    render_sidebar(mut session.frame, host, state, c, us, mut lay)
+    render_tabs(mut session.frame, host, state, c, us, mut lay)
+    render_editor(mut session.frame, host, session.cache, state, c, us, mut lay)
+    render_toast(mut session.frame, host, state, c, us, mut lay)
+    render_overlay(mut session.frame, host, state, c, us, mut lay)
     session.layout = lay
     session.frame_count += 1u64
 }
@@ -1867,6 +2926,47 @@ priv fn line_end_at(text: str, pos: u64) -> u64 {
     e
 }
 
+priv fn word_char_byte(b: u8) -> bool {
+    b >= 128u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn prev_word(text: str, pos: u64) -> u64 {
+    let p = marklight.domain.TextBuffer.clamp_pos(text, pos)
+    while p > 0u64 {
+        let q = prev_boundary(text, p)
+        if word_char_byte(text.byte(q)) {
+            break
+        }
+        p = q
+    }
+    while p > 0u64 {
+        let q = prev_boundary(text, p)
+        if !word_char_byte(text.byte(q)) {
+            break
+        }
+        p = q
+    }
+    p
+}
+
+priv fn next_word(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let p = marklight.domain.TextBuffer.clamp_pos(text, pos)
+    while p < n {
+        if word_char_byte(text.byte(p)) {
+            break
+        }
+        p = next_boundary(text, p)
+    }
+    while p < n {
+        if !word_char_byte(text.byte(p)) {
+            break
+        }
+        p = next_boundary(text, p)
+    }
+    p
+}
+
 priv fn apply_text_input(mut state: marklight.domain.AppState, text: str) {
     let idx = active_tab_index(state)
     if idx is .None {
@@ -1918,6 +3018,96 @@ priv fn apply_raw_delete(mut state: marklight.domain.AppState, i: u64) {
     mark_tab_edited(mut state, i)
 }
 
+priv fn apply_word_delete(mut state: marklight.domain.AppState, i: u64, backward: bool) {
+    let range = state.tabs[i].buffer.selection_range()
+    if range.end > range.start {
+        state.tabs[i].buffer.replace_range(range.start, range.end, "")
+        mark_tab_edited(mut state, i)
+        return
+    }
+    let text = state.tabs[i].buffer.text.clone()
+    let caret = range.start
+    if backward {
+        if caret == 0u64 {
+            return
+        }
+        let prev = prev_word(text, caret)
+        if prev < caret {
+            state.tabs[i].buffer.replace_range(prev, caret, "")
+            mark_tab_edited(mut state, i)
+        }
+    } else {
+        if caret >= text.len() {
+            return
+        }
+        let next = next_word(text, caret)
+        if next > caret {
+            state.tabs[i].buffer.replace_range(caret, next, "")
+            mark_tab_edited(mut state, i)
+        }
+    }
+}
+
+priv fn apply_raw_word_move(mut state: marklight.domain.AppState, i: u64, left: bool, shift: bool) {
+    let text = state.tabs[i].buffer.text.clone()
+    let cursor_start = state.tabs[i].buffer.cursor_start
+    let cursor_end = state.tabs[i].buffer.cursor_end
+    let caret = if left { prev_word(text, cursor_end) } else { next_word(text, cursor_end) }
+    if shift {
+        state.tabs[i].buffer.set_selection(cursor_start, caret)
+    } else {
+        state.tabs[i].buffer.set_selection(caret, caret)
+    }
+}
+
+priv fn apply_raw_vertical(mut session: UiSession, mut state: marklight.domain.AppState, i: u64, delta_rows: i64, shift: bool, host: u64) needs { MlHost } {
+    let text = state.tabs[i].buffer.text.clone()
+    let cursor_start = state.tabs[i].buffer.cursor_start
+    let cursor_end = state.tabs[i].buffer.cursor_end
+    let cache = session.cache
+    if !cache.valid || cache.rows.is_empty() {
+        return
+    }
+    let caret_disp = model_to_display(cache.segs.clone(), cache.disp.clone(), cursor_end)
+    let cr = row_index_for_disp(cache, caret_disp)
+    let crow = cache.rows[cr]
+    let c = state.theme_colors
+    let gx = session.layout.goal_x
+    if gx < 0 {
+        let b: Vec<u64> = []
+        collect_row_bounds(cache, crow, mut b)
+        gx = crow.content_x_offset + measure_row_range(host, cache, c, crow, crow.content_start, caret_disp, b)
+        session.layout.goal_x = gx
+    }
+    let n = cache.rows.len().to_i64()
+    let target_i = cr.to_i64() + delta_rows
+    if target_i < 0i64 {
+        target_i = 0i64
+    }
+    if target_i >= n {
+        target_i = n - 1i64
+    }
+    let trow = cache.rows[target_i.to_u64()]
+    let local_x = gx - trow.content_x_offset
+    let slice = cache.disp[trow.content_start..trow.disp_end].clone()
+    let off = 0u64
+    if local_x > 0 && !slice.is_empty() {
+        off = hit_char(host, slice.clone(), trow.font_size, FACE_REGULAR, local_x)
+        if off > slice.len() {
+            off = slice.len()
+        }
+        off = slice.floor_char_boundary(off)
+    }
+    let disp_byte = trow.content_start + off
+    let caret = display_to_model(cache.segs.clone(), text.clone(), disp_byte)
+    if shift {
+        state.tabs[i].buffer.set_selection(cursor_start, caret)
+    } else {
+        state.tabs[i].buffer.set_selection(caret, caret)
+        session.layout.goal_x = -1
+    }
+}
+
 priv fn apply_raw_move(mut state: marklight.domain.AppState, i: u64, code: i32, shift: bool) {
     let text = state.tabs[i].buffer.text.clone()
     let range = state.tabs[i].buffer.selection_range()
@@ -1937,32 +3127,11 @@ priv fn apply_raw_move(mut state: marklight.domain.AppState, i: u64, code: i32, 
             caret = next_boundary(text, if shift { sel_end } else { range.end })
         }
     } else if code == KEY_HOME {
-        caret = line_start_at(text, range.start)
+        let base = if shift { sel_end } else { range.start }
+        caret = line_start_at(text, base)
     } else if code == KEY_END {
-        caret = line_end_at(text, range.end)
-    } else if code == KEY_UP {
-        let ls = line_start_at(text, range.start)
-        if ls == 0u64 {
-            caret = ls
-        } else {
-            let col = range.start - ls
-            let prev_end = ls - 1u64
-            let prev_start = line_start_at(text, prev_end)
-            let target = std.num.min<u64>(prev_start + col, prev_end)
-            caret = marklight.domain.TextBuffer.clamp_pos(text, target)
-        }
-    } else if code == KEY_DOWN {
-        let le = line_end_at(text, range.end)
-        if le >= text.len() {
-            caret = le
-        } else {
-            let ls = line_start_at(text, range.end)
-            let col = range.end - ls
-            let next_start = le + 1u64
-            let next_end = line_end_at(text, next_start)
-            let target = std.num.min<u64>(next_start + col, next_end)
-            caret = marklight.domain.TextBuffer.clamp_pos(text, target)
-        }
+        let base = if shift { sel_end } else { range.end }
+        caret = line_end_at(text, base)
     }
     if shift {
         state.tabs[i].buffer.set_selection(sel_start, caret)
@@ -1993,20 +3162,138 @@ priv fn input_backspace(mut b: marklight.domain.TextBuffer) {
     b.replace_range(prev, caret, "")
 }
 
-priv fn input_move(mut b: marklight.domain.TextBuffer, code: i32) {
+priv fn input_delete(mut b: marklight.domain.TextBuffer) {
+    let range = b.selection_range()
+    if range.end > range.start {
+        b.replace_range(range.start, range.end, "")
+        return
+    }
+    let text = b.text.clone()
+    let caret = range.start
+    if caret >= text.len() {
+        return
+    }
+    let next = next_boundary(text, caret)
+    b.replace_range(caret, next, "")
+}
+
+priv fn input_move(mut b: marklight.domain.TextBuffer, code: i32, shift: bool) {
     let text = b.text.clone()
     let range = b.selection_range()
-    let caret: u64 = range.end
+    let anchor = b.cursor_start
+    let focus = b.cursor_end
+    let caret: u64 = focus
     if code == KEY_LEFT {
-        caret = prev_boundary(text, range.start)
+        if !shift && range.end > range.start {
+            caret = range.start
+        } else {
+            caret = prev_boundary(text, if shift { focus } else { range.start })
+        }
     } else if code == KEY_RIGHT {
-        caret = next_boundary(text, range.end)
+        if !shift && range.end > range.start {
+            caret = range.end
+        } else {
+            caret = next_boundary(text, if shift { focus } else { range.end })
+        }
     } else if code == KEY_HOME {
-        caret = line_start_at(text, range.start)
+        caret = line_start_at(text, if shift { focus } else { range.start })
     } else if code == KEY_END {
-        caret = line_end_at(text, range.end)
+        caret = line_end_at(text, if shift { focus } else { range.end })
     }
-    b.set_selection(caret, caret)
+    if shift {
+        b.set_selection(anchor, caret)
+    } else {
+        b.set_selection(caret, caret)
+    }
+}
+
+priv fn input_delete_word(mut b: marklight.domain.TextBuffer, backward: bool) {
+    let range = b.selection_range()
+    if range.end > range.start {
+        b.replace_range(range.start, range.end, "")
+        return
+    }
+    let text = b.text.clone()
+    let caret = range.start
+    if backward {
+        if caret == 0u64 { return }
+        let prev = prev_word(text, caret)
+        if prev < caret { b.replace_range(prev, caret, "") }
+    } else {
+        if caret >= text.len() { return }
+        let next = next_word(text, caret)
+        if next > caret { b.replace_range(caret, next, "") }
+    }
+}
+
+priv fn buffer_selection_text(b: marklight.domain.TextBuffer) -> str {
+    let r = b.selection_range()
+    if r.end <= r.start {
+        return ""
+    }
+    b.text[r.start..r.end].clone()
+}
+
+priv fn clipboard_set(host: u64, text: str) needs { MlHost } {
+    let bytes = std.bytes.of_str(text.clone())
+    MlHost.ml_host_clipboard_set(host, bytes, text.len)
+}
+
+priv fn clipboard_get(host: u64) -> str needs { MlHost } {
+    let cap: u32 = 16384u32
+    let buf: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < cap.to_u64() {
+        buf.push(0u8)
+        i += 1u64
+    }
+    let n = MlHost.ml_host_clipboard_get(host, mut buf.slice_mut(0u64, cap.to_u64()), cap)
+    if n <= 0 {
+        return ""
+    }
+    let lim = std.num.min<u64>(n.to_u64(), cap.to_u64())
+    let out: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < lim {
+        out.push(buf[j])
+        j += 1u64
+    }
+    let text: str = try {
+        std.text.from_utf8(out)?
+    } catch {
+        _ => ""
+    }
+    text
+}
+
+priv fn buffer_copy(mut session: UiSession, b: marklight.domain.TextBuffer) -> bool needs { MlHost } {
+    let t = buffer_selection_text(b)
+    if t.is_empty() {
+        return false
+    }
+    clipboard_set(session.host_handle, t)
+    true
+}
+
+priv fn buffer_cut(mut session: UiSession, mut b: marklight.domain.TextBuffer) -> bool needs { MlHost } {
+    let r = b.selection_range()
+    if r.end <= r.start {
+        return false
+    }
+    let t = b.text[r.start..r.end].clone()
+    clipboard_set(session.host_handle, t)
+    b.replace_range(r.start, r.end, "")
+    true
+}
+
+priv fn buffer_paste(mut session: UiSession, mut b: marklight.domain.TextBuffer) -> bool needs { MlHost } {
+    let raw = clipboard_get(session.host_handle)
+    if raw.is_empty() {
+        return false
+    }
+    let text = raw.replace("\r\n", "\n")
+    input_insert(mut b, text)
+    true
 }
 
 priv fn dispatch_cmd(mut state: marklight.domain.AppState, move cmd: marklight.domain.Command) needs { std.sys.Env, std.sys.Fs } {
@@ -2039,6 +3326,9 @@ priv fn hit_test_index(session: UiSession, x: i32, y: i32, overlay_open: bool) -
         if overlay_open && h_layer != 1u8 {
             continue
         }
+        if !overlay_open && h_layer != 0u8 {
+            continue
+        }
         let hx = hits[i].x
         let hy = hits[i].y
         let hw = hits[i].w
@@ -2050,8 +3340,57 @@ priv fn hit_test_index(session: UiSession, x: i32, y: i32, overlay_open: bool) -
     .None
 }
 
-priv fn place_caret_from_click(mut session: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) {
-    let _ = x
+// Map a screen point over the editor to an exact model byte offset.
+priv fn editor_model_at_point(mut session: UiSession, mut state: marklight.domain.AppState, host: u64, x: i32, y: i32) -> Option<u64> needs { MlHost } {
+    let idx = active_tab_index(state)
+    if idx is .None {
+        return .None
+    }
+    let .Some(i) = idx else { return .None }
+    let lay = session.layout
+    let cache = session.cache
+    if !cache.valid || cache.rows.is_empty() {
+        return .None
+    }
+    let rel = y - lay.ed_content_y - lay.ed_pad_y + lay.scroll_y
+    let n = cache.rows.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let r = cache.rows[mid]
+        if r.y + r.h <= rel {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let ri = lo
+    if ri >= n {
+        ri = n - 1u64
+        let last = cache.rows[ri]
+        if rel > last.y + last.h {
+            let slice = cache.disp[last.content_start..last.disp_end].clone()
+            let dispb = last.content_start + slice.len()
+            return .Some(display_to_model(cache.segs.clone(), state.tabs[i].buffer.text.clone(), dispb))
+        }
+    }
+    let row = cache.rows[ri]
+    let local_x = x - lay.ed_x - lay.ed_pad_x - row.content_x_offset
+    let slice = cache.disp[row.content_start..row.disp_end].clone()
+    let off = 0u64
+    if local_x > 0 && !slice.is_empty() {
+        off = hit_char(host, slice.clone(), row.font_size, FACE_REGULAR, local_x)
+        if off > slice.len() {
+            off = slice.len()
+        }
+        off = slice.floor_char_boundary(off)
+    }
+    let dispb = row.content_start + off
+    .Some(display_to_model(cache.segs.clone(), state.tabs[i].buffer.text.clone(), dispb))
+}
+
+priv fn place_caret_from_click(mut session: UiSession, mut state: marklight.domain.AppState, host: u64, x: i32, y: i32, shift: bool, clicks: u64) needs { MlHost } {
     let idx = active_tab_index(state)
     if idx is .None {
         return
@@ -2060,25 +3399,109 @@ priv fn place_caret_from_click(mut session: UiSession, mut state: marklight.doma
     if state.tabs[i].archived {
         return
     }
-    let lay = session.layout
-    if !session.cache.valid || session.cache.line_starts.is_empty() {
+    match editor_model_at_point(mut session, mut state, host, x, y) {
+        .Some(model) => {
+            let buffer = state.tabs[i].buffer
+            if shift {
+                state.tabs[i].buffer.set_selection(buffer.cursor_start, model)
+            } else if clicks >= 3u64 {
+                let text = buffer.text.clone()
+                let ls = line_start_at(text.clone(), model)
+                let le = line_end_at(text.clone(), model)
+                state.tabs[i].buffer.set_selection(ls, le)
+            } else if clicks == 2u64 {
+                let text = buffer.text.clone()
+                let n = text.len()
+                let s = model
+                let e = model
+                while s > 0u64 {
+                    let q = prev_boundary(text.clone(), s)
+                    if !word_char_byte(text.byte(q)) { break }
+                    s = q
+                }
+                while e < n && word_char_byte(text.byte(e)) {
+                    e = next_boundary(text.clone(), e)
+                }
+                if e > s {
+                    state.tabs[i].buffer.set_selection(s, e)
+                } else {
+                    state.tabs[i].buffer.set_selection(model, model)
+                }
+            } else {
+                state.tabs[i].buffer.set_selection(model, model)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sync_focus(mut session: UiSession, state: marklight.domain.AppState) {
+    let ov = state.overlay
+    if ov is marklight.domain.Overlay.Rename {
+        session.layout.focus = FOCUS_RENAME
+        session.layout.focus_field = 1u8
         return
     }
-    let rel = y - lay.ed_content_y - lay.ed_pad_y + lay.scroll_y
-    let line: i64 = 0i64
-    if rel > 0 && lay.ed_line_h > 0 {
-        line = (rel / lay.ed_line_h).to_i64()
+    if ov is marklight.domain.Overlay.Settings {
+        session.layout.focus = FOCUS_BASE_DIR
+        session.layout.focus_field = 1u8
+        return
     }
-    let total = session.cache.line_starts.len().to_i64()
-    if line < 0i64 {
-        line = 0i64
+    session.layout.focus_field = 0u8
+    let f = session.layout.focus
+    if f == FOCUS_RENAME || f == FOCUS_BASE_DIR {
+        if active_tab_index(state) is .Some(_) {
+            session.layout.focus = FOCUS_EDITOR
+        } else {
+            session.layout.focus = FOCUS_NONE
+        }
     }
-    if line >= total {
-        line = total - 1i64
+}
+
+priv fn ensure_caret_visible(mut session: UiSession, state: marklight.domain.AppState, host: u64) needs { MlHost } {
+    let idx = active_tab_index(state)
+    if idx is .None {
+        return
     }
-    let lu = line.to_u64()
-    let pos = session.cache.line_starts[lu]
-    state.tabs[i].buffer.set_selection(pos, pos)
+    let .Some(i) = idx else { return }
+    let mode = state.tabs[i].mode
+    let collapsed = state.config.sidebar_collapsed
+    let ed_w = session.layout.width - (if collapsed { 0 } else { SIDEBAR_W })
+    let _ = ensure_cache(mut session.cache, state, i, mode, host, ed_w)
+    if !session.cache.valid || session.cache.rows.is_empty() {
+        return
+    }
+    let cache = session.cache
+    let caret_model = state.tabs[i].buffer.cursor_end
+    let caret_disp = model_to_display(cache.segs.clone(), cache.disp.clone(), caret_model)
+    let cri = row_index_for_disp(cache, caret_disp)
+    let row = cache.rows[cri]
+    let lay = session.layout
+    let pad_y: i32 = if lay.ed_pad_y > 0 { lay.ed_pad_y } else { 18 }
+    lay.ed_pad_y = pad_y
+    let content_h = lay.ed_content_h
+    if content_h <= 0 {
+        content_h = lay.height - TAB_BAR_H
+    }
+    let top = pad_y + row.y
+    let bottom = top + row.h
+    if top < lay.scroll_y {
+        lay.scroll_y = top
+    }
+    if bottom > lay.scroll_y + content_h {
+        lay.scroll_y = bottom - content_h
+    }
+    if lay.scroll_y < 0 {
+        lay.scroll_y = 0
+    }
+    let max_scroll = pad_y * 2 + cache.rows_height - content_h
+    if max_scroll < 0 {
+        max_scroll = 0
+    }
+    if lay.scroll_y > max_scroll {
+        lay.scroll_y = max_scroll
+    }
+    session.layout = lay
 }
 
 priv fn perform_action(
@@ -2090,33 +3513,52 @@ priv fn perform_action(
     arg: str,
     click_x: i32,
     click_y: i32,
-) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let _ = click_x
+    mods: u32,
+) -> bool needs { std.sys.Env, std.sys.Fs, MlHost } {
     if op == HIT_NONE {
         return false
     }
+    let host = session.host_handle
+    let shift = (mods & MOD_SHIFT) != 0u32
+    if op != HIT_FOCUS_EDITOR && op != HIT_FOCUS_INPUT && op != HIT_TOGGLE_TASK && op != HIT_OPEN_LINK {
+        session.layout.focus = FOCUS_NONE
+    }
     if op == HIT_NEW_NOTE {
-        session.layout.editor_focused = false
         session.layout.scroll_y = 0
+        session.layout.goal_x = -1
+        session.layout.dragging_editor = false
         dispatch_cmd(mut state, marklight.domain.Command.NewNote)
+        session.layout.focus = FOCUS_EDITOR
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_OPEN_NOTE {
-        session.layout.editor_focused = false
         session.layout.scroll_y = 0
+        session.layout.goal_x = -1
+        session.layout.dragging_editor = false
         dispatch_cmd(mut state, marklight.domain.Command.OpenNote(arg.clone()))
+        session.layout.focus = FOCUS_EDITOR
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_SELECT_TAB {
-        session.layout.editor_focused = false
         session.layout.scroll_y = 0
+        session.layout.goal_x = -1
+        session.layout.dragging_editor = false
         dispatch_cmd(mut state, marklight.domain.Command.SelectTab(arg.clone()))
+        session.layout.focus = FOCUS_EDITOR
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_CLOSE_TAB {
-        session.layout.editor_focused = false
         session.layout.scroll_y = 0
+        session.layout.goal_x = -1
+        session.layout.dragging_editor = false
         dispatch_cmd(mut state, marklight.domain.Command.CloseTab(arg.clone()))
+        if active_tab_index(state) is .Some(_) {
+            session.layout.focus = FOCUS_EDITOR
+        }
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_TOGGLE_SIDEBAR {
@@ -2133,17 +3575,33 @@ priv fn perform_action(
         return true
     }
     if op == HIT_SET_MODE {
-        session.layout.editor_focused = false
         session.layout.scroll_y = 0
+        session.layout.goal_x = -1
+        session.layout.dragging_editor = false
         dispatch_cmd(mut state, marklight.domain.Command.SetMode(mode_from_u8(num.to_u8())))
+        session.layout.focus = FOCUS_EDITOR
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_ARCHIVE_ACTIVE {
         dispatch_cmd(mut state, marklight.domain.Command.ToggleArchiveActive)
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_RESTORE_NOTE {
         dispatch_cmd(mut state, marklight.domain.Command.RestoreNote(arg.clone()))
+        session.layout.focus = FOCUS_EDITOR
+        sync_focus(mut session, state)
+        return true
+    }
+    if op == HIT_RENAME_NOTE {
+        dispatch_cmd(mut state, marklight.domain.Command.StartRename(arg.clone()))
+        sync_focus(mut session, state)
+        return true
+    }
+    if op == HIT_ARCHIVE_NOTE {
+        dispatch_cmd(mut state, marklight.domain.Command.ArchiveNote(arg.clone()))
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_TOGGLE_SETTINGS {
@@ -2152,6 +3610,7 @@ priv fn perform_action(
         if !was_open {
             session.layout.theme_scroll = 0
         }
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_DISMISS_STATUS {
@@ -2168,6 +3627,7 @@ priv fn perform_action(
     }
     if op == HIT_APPLY_BASE_DIR {
         dispatch_cmd(mut state, marklight.domain.Command.ApplyBaseDirFromInput)
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_RELOAD_NOTES {
@@ -2180,10 +3640,12 @@ priv fn perform_action(
     }
     if op == HIT_CANCEL_OVERLAY {
         dispatch_cmd(mut state, marklight.domain.Command.CancelOverlay)
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_COMMIT_RENAME {
         dispatch_cmd(mut state, marklight.domain.Command.CommitRename)
+        sync_focus(mut session, state)
         return true
     }
     if op == HIT_TOGGLE_TASK {
@@ -2195,20 +3657,57 @@ priv fn perform_action(
         return true
     }
     if op == HIT_FOCUS_EDITOR {
-        session.layout.editor_focused = true
-        if editor_accepts_input(state) {
-            place_caret_from_click(mut session, mut state, click_x, click_y)
+        session.layout.focus = FOCUS_EDITOR
+        session.layout.goal_x = -1
+        if !overlay_is_open(state) {
+            place_caret_from_click(mut session, mut state, host, click_x, click_y, shift, session.layout.click_count)
+            if active_tab_index(state) is .Some(i) {
+                if !state.tabs[i].archived {
+                    session.layout.dragging_editor = true
+                }
+            }
         }
         return true
     }
     if op == HIT_FOCUS_INPUT {
-        session.layout.focus_field = 1u8
+        if state.overlay is marklight.domain.Overlay.Rename {
+            session.layout.focus = FOCUS_RENAME
+            session.layout.focus_field = 1u8
+            let lay = session.layout
+            let local_x = click_x - (lay.input_x + 9 - lay.input_scroll)
+            let text = state.rename_input.text.clone()
+            let off = hit_char(host, text.clone(), 14.0f32, FACE_REGULAR, local_x)
+            let off2 = std.num.min<u64>(off, text.len())
+            if shift {
+                let anchor = state.rename_input.cursor_start
+                state.rename_input.set_selection(anchor, off2)
+            } else {
+                state.rename_input.set_selection(off2, off2)
+            }
+            return true
+        }
+        if state.overlay is marklight.domain.Overlay.Settings {
+            session.layout.focus = FOCUS_BASE_DIR
+            session.layout.focus_field = 1u8
+            let lay = session.layout
+            let local_x = click_x - (lay.input_x + 9 - lay.input_scroll)
+            let text = state.base_dir_input.text.clone()
+            let off = hit_char(host, text.clone(), 13.0f32, FACE_REGULAR, local_x)
+            let off2 = std.num.min<u64>(off, text.len())
+            if shift {
+                let anchor = state.base_dir_input.cursor_start
+                state.base_dir_input.set_selection(anchor, off2)
+            } else {
+                state.base_dir_input.set_selection(off2, off2)
+            }
+            return true
+        }
         return false
     }
     false
 }
 
-priv fn handle_click(mut session: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn handle_click(mut session: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32, mods: u32) -> bool needs { std.sys.Env, std.sys.Fs, MlHost } {
     let ov = overlay_is_open(state)
     match hit_test_index(session, x, y, ov) {
         .Some(i) => {
@@ -2216,7 +3715,29 @@ priv fn handle_click(mut session: UiSession, mut state: marklight.domain.AppStat
             let num = session.frame.hits[i].num
             let num2 = session.frame.hits[i].num2
             let arg = session.frame.hits[i].arg.clone()
-            perform_action(mut session, mut state, op, num, num2, arg, x, y)
+            let res = perform_action(mut session, mut state, op, num, num2, arg, x, y, mods)
+            if res {
+                sync_focus(mut session, state)
+            }
+            res
+        }
+        .None => false,
+    }
+}
+
+priv fn handle_middle_click(mut session: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if overlay_is_open(state) {
+        return false
+    }
+    match hit_test_index(session, x, y, false) {
+        .Some(i) => {
+            let op = session.frame.hits[i].op
+            if op == HIT_SELECT_TAB || op == HIT_CLOSE_TAB {
+                let id = session.frame.hits[i].arg.clone()
+                dispatch_cmd(mut state, marklight.domain.Command.CloseTab(id))
+                return true
+            }
+            false
         }
         .None => false,
     }
@@ -2230,6 +3751,12 @@ priv fn handle_scroll(mut session: UiSession, state: marklight.domain.AppState, 
     let lay = session.layout
     let changed = false
     if state.overlay is marklight.domain.Overlay.Settings {
+        let px = lay.pointer_x
+        let py = lay.pointer_y
+        let in_themes = lay.theme_w > 0 && lay.theme_h > 0 && px >= lay.theme_x && px < lay.theme_x + lay.theme_w && py >= lay.theme_y && py < lay.theme_y + lay.theme_h
+        if !in_themes {
+            return false
+        }
         let stride = 40i32
         let content_h = state.themes.len().to_i32() * stride
         let max_s = content_h - lay.theme_h
@@ -2272,23 +3799,26 @@ priv fn handle_scroll(mut session: UiSession, state: marklight.domain.AppState, 
             lay.sidebar_scroll = next
             changed = true
         }
-    } else {
-        let line_h = lay.ed_line_h
-        let max_s = lay.ed_pad_y * 2 + lay.ed_line_count.to_i32() * line_h - lay.ed_content_h
-        if max_s < 0 {
-            max_s = 0
-        }
-        let next = lay.scroll_y + dy
-        if next < 0 {
-            next = 0
-        }
-        if next > max_s {
-            next = max_s
-        }
-        if next != lay.scroll_y {
-            lay.scroll_y = next
-            changed = true
-        }
+        session.layout = lay
+        return changed
+    }
+    let in_editor = lay.pointer_valid && lay.pointer_x >= lay.ed_x && lay.pointer_x < lay.ed_x + lay.ed_w && lay.pointer_y >= lay.ed_content_y && lay.pointer_y < lay.ed_content_y + lay.ed_content_h
+    if !in_editor {
+        return false
+    }
+    let rows_h = lay.ed_pad_y * 2 + lay.ed_line_count.to_i32() * lay.ed_line_h
+    if session.cache.valid && session.cache.rows_height > 0 {
+        rows_h = lay.ed_pad_y * 2 + session.cache.rows_height
+    }
+    let max_s = rows_h - lay.ed_content_h
+    if max_s < 0 {
+        max_s = 0
+    }
+    let next = lay.scroll_y + dy
+    let nxt = if next < 0 { 0 } else if next > max_s { max_s } else { next }
+    if nxt != lay.scroll_y {
+        lay.scroll_y = nxt
+        changed = true
     }
     session.layout = lay
     changed
@@ -2298,15 +3828,143 @@ priv fn handle_scroll(mut session: UiSession, state: marklight.domain.AppState, 
 // Event handling
 // ---------------------------------------------------------------------------
 
-priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState, ev: UiEvent) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn handle_overlay_key(mut session: UiSession, mut state: marklight.domain.AppState, code: i32, shift: bool, ctrl: bool) -> bool needs { std.sys.Env, std.sys.Fs, MlHost } {
+    let is_rename = state.overlay is marklight.domain.Overlay.Rename
+    if is_rename {
+        if code == KEY_ENTER {
+            dispatch_cmd(mut state, marklight.domain.Command.CommitRename)
+            sync_focus(mut session, state)
+            return true
+        }
+        if ctrl && code == 97 {
+            state.rename_input.set_selection(0u64, state.rename_input.text.len())
+            return true
+        }
+        if ctrl && code == 99 {
+            let _ = buffer_copy(mut session, state.rename_input)
+            return true
+        }
+        if ctrl && code == 120 {
+            if buffer_cut(mut session, mut state.rename_input) {
+                sync_focus(mut session, state)
+            }
+            return true
+        }
+        if ctrl && code == 118 {
+            let _ = buffer_paste(mut session, mut state.rename_input)
+            return true
+        }
+        if ctrl && code == 122 {
+            if shift {
+                let _ = state.rename_input.redo()
+            } else {
+                let _ = state.rename_input.undo()
+            }
+            return true
+        }
+        if ctrl && code == 121 {
+            let _ = state.rename_input.redo()
+            return true
+        }
+        if ctrl && code == KEY_BACKSPACE {
+            input_delete_word(mut state.rename_input, true)
+            return true
+        }
+        if ctrl && code == KEY_DELETE {
+            input_delete_word(mut state.rename_input, false)
+            return true
+        }
+        if code == KEY_BACKSPACE {
+            input_backspace(mut state.rename_input)
+            return true
+        }
+        if code == KEY_DELETE {
+            input_delete(mut state.rename_input)
+            return true
+        }
+        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END {
+            input_move(mut state.rename_input, code, shift)
+            return true
+        }
+        return false
+    }
+    if state.overlay is marklight.domain.Overlay.Settings {
+        if code == KEY_ENTER {
+            dispatch_cmd(mut state, marklight.domain.Command.ApplyBaseDirFromInput)
+            sync_focus(mut session, state)
+            return true
+        }
+        if ctrl && code == 44 {
+            dispatch_cmd(mut state, marklight.domain.Command.CancelOverlay)
+            sync_focus(mut session, state)
+            return true
+        }
+        if ctrl && code == 97 {
+            state.base_dir_input.set_selection(0u64, state.base_dir_input.text.len())
+            return true
+        }
+        if ctrl && code == 99 {
+            let _ = buffer_copy(mut session, state.base_dir_input)
+            return true
+        }
+        if ctrl && code == 120 {
+            if buffer_cut(mut session, mut state.base_dir_input) {
+                sync_focus(mut session, state)
+            }
+            return true
+        }
+        if ctrl && code == 118 {
+            let _ = buffer_paste(mut session, mut state.base_dir_input)
+            return true
+        }
+        if ctrl && code == 122 {
+            if shift {
+                let _ = state.base_dir_input.redo()
+            } else {
+                let _ = state.base_dir_input.undo()
+            }
+            return true
+        }
+        if ctrl && code == 121 {
+            let _ = state.base_dir_input.redo()
+            return true
+        }
+        if ctrl && code == KEY_BACKSPACE {
+            input_delete_word(mut state.base_dir_input, true)
+            return true
+        }
+        if ctrl && code == KEY_DELETE {
+            input_delete_word(mut state.base_dir_input, false)
+            return true
+        }
+        if code == KEY_BACKSPACE {
+            input_backspace(mut state.base_dir_input)
+            return true
+        }
+        if code == KEY_DELETE {
+            input_delete(mut state.base_dir_input)
+            return true
+        }
+        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END {
+            input_move(mut state.base_dir_input, code, shift)
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState, ev: UiEvent) -> bool needs { std.sys.Env, std.sys.Fs, MlHost } {
     let code = ev.a
     let mods = ev.mods
     let shift = (mods & MOD_SHIFT) != 0u32
-    let ctrl = (mods & MOD_CTRL) != 0u32
+    let ctrl = ((mods & MOD_CTRL) != 0u32) && ((mods & MOD_ALT) == 0u32) && ((mods & MOD_SUPER) == 0u32)
     let ov = state.overlay
+    let host = session.host_handle
     if code == KEY_ESCAPE {
         if !(ov is marklight.domain.Overlay.None) {
             dispatch_cmd(mut state, marklight.domain.Command.CancelOverlay)
+            sync_focus(mut session, state)
             return true
         }
         match state.status {
@@ -2318,59 +3976,29 @@ priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState,
         }
         return false
     }
-    if ov is marklight.domain.Overlay.Rename {
-        if code == KEY_ENTER {
-            dispatch_cmd(mut state, marklight.domain.Command.CommitRename)
-            return true
+    if !(ov is marklight.domain.Overlay.None) {
+        let r = handle_overlay_key(mut session, mut state, code, shift, ctrl)
+        if r {
+            sync_focus(mut session, state)
         }
-        if ctrl && code == 97 {
-            state.rename_input.set_selection(0u64, state.rename_input.text.len())
-            return true
-        }
-        if code == KEY_BACKSPACE {
-            input_backspace(mut state.rename_input)
-            return true
-        }
-        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END {
-            input_move(mut state.rename_input, code)
-            return true
-        }
-        return false
-    }
-    if ov is marklight.domain.Overlay.Settings {
-        if code == KEY_ENTER {
-            dispatch_cmd(mut state, marklight.domain.Command.ApplyBaseDirFromInput)
-            return true
-        }
-        if ctrl && code == 44 {
-            dispatch_cmd(mut state, marklight.domain.Command.CancelOverlay)
-            return true
-        }
-        if ctrl && code == 97 {
-            state.base_dir_input.set_selection(0u64, state.base_dir_input.text.len())
-            return true
-        }
-        if code == KEY_BACKSPACE {
-            input_backspace(mut state.base_dir_input)
-            return true
-        }
-        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END {
-            input_move(mut state.base_dir_input, code)
-            return true
-        }
-        return false
+        return r
     }
     if ctrl {
         if code == 110 {
-            session.layout.editor_focused = false
             session.layout.scroll_y = 0
+            session.layout.goal_x = -1
             dispatch_cmd(mut state, marklight.domain.Command.NewNote)
+            session.layout.focus = FOCUS_EDITOR
             return true
         }
         if code == 119 {
-            session.layout.editor_focused = false
             session.layout.scroll_y = 0
+            session.layout.goal_x = -1
             dispatch_cmd(mut state, marklight.domain.Command.CloseActiveTab)
+            if active_tab_index(state) is .Some(_) {
+                session.layout.focus = FOCUS_EDITOR
+            }
+            sync_focus(mut session, state)
             return true
         }
         if code == 115 {
@@ -2382,9 +4010,11 @@ priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState,
             return true
         }
         if code == 101 {
-            session.layout.editor_focused = false
             session.layout.scroll_y = 0
+            session.layout.goal_x = -1
             dispatch_cmd(mut state, marklight.domain.Command.CycleMode)
+            session.layout.focus = FOCUS_EDITOR
+            sync_focus(mut session, state)
             return true
         }
         if code == 44 {
@@ -2393,110 +4023,222 @@ priv fn handle_key(mut session: UiSession, mut state: marklight.domain.AppState,
             if !was_open {
                 session.layout.theme_scroll = 0
             }
+            sync_focus(mut session, state)
             return true
         }
         if code == 97 && shift {
             dispatch_cmd(mut state, marklight.domain.Command.ToggleArchiveActive)
+            sync_focus(mut session, state)
             return true
         }
         if code == KEY_TAB {
-            session.layout.editor_focused = false
             session.layout.scroll_y = 0
+            session.layout.goal_x = -1
             if shift {
                 dispatch_cmd(mut state, marklight.domain.Command.PrevTab)
             } else {
                 dispatch_cmd(mut state, marklight.domain.Command.NextTab)
             }
+            session.layout.focus = FOCUS_EDITOR
+            sync_focus(mut session, state)
             return true
         }
         if code >= 49 && code <= 57 {
-            session.layout.editor_focused = false
             session.layout.scroll_y = 0
+            session.layout.goal_x = -1
             if code == 57 {
                 dispatch_cmd(mut state, marklight.domain.Command.SelectTabIndex(std.u64.MAX))
             } else {
                 dispatch_cmd(mut state, marklight.domain.Command.SelectTabIndex((code - 49).to_u64()))
             }
+            session.layout.focus = FOCUS_EDITOR
+            sync_focus(mut session, state)
             return true
+        }
+        if code == 97 {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if state.tabs[ii].archived || session.layout.focus != FOCUS_EDITOR { return false }
+            let n = state.tabs[ii].buffer.text.len()
+            state.tabs[ii].buffer.set_selection(0u64, n)
+            return true
+        }
+        if code == 99 {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if session.layout.focus != FOCUS_EDITOR { return false }
+            let _ = buffer_copy(mut session, state.tabs[ii].buffer)
+            return true
+        }
+        if code == 120 {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if session.layout.focus != FOCUS_EDITOR || !editor_accepts_input(state) { return false }
+            if buffer_cut(mut session, mut state.tabs[ii].buffer) {
+                mark_tab_edited(mut state, ii)
+                return true
+            }
+            return false
+        }
+        if code == 118 {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if session.layout.focus != FOCUS_EDITOR || !editor_accepts_input(state) { return false }
+            if buffer_paste(mut session, mut state.tabs[ii].buffer) {
+                mark_tab_edited(mut state, ii)
+                ensure_caret_visible(mut session, state, host)
+                return true
+            }
+            return false
         }
         if code == 122 {
             let idx = active_tab_index(state)
-            if idx is .Some(i) {
+            if idx is .Some(_) {
                 let .Some(ii) = idx else { return false }
-                if !state.tabs[ii].archived && state.tabs[ii].buffer.undo() {
-                    mark_tab_edited(mut state, ii)
-                    return true
+                if !state.tabs[ii].archived {
+                    let ok = if shift { state.tabs[ii].buffer.redo() } else { state.tabs[ii].buffer.undo() }
+                    if ok {
+                        mark_tab_edited(mut state, ii)
+                        ensure_caret_visible(mut session, state, host)
+                        return true
+                    }
                 }
             }
             return false
         }
         if code == 121 {
             let idx = active_tab_index(state)
-            if idx is .Some(i) {
+            if idx is .Some(_) {
                 let .Some(ii) = idx else { return false }
                 if !state.tabs[ii].archived && state.tabs[ii].buffer.redo() {
                     mark_tab_edited(mut state, ii)
+                    ensure_caret_visible(mut session, state, host)
                     return true
                 }
             }
             return false
         }
+        if code == KEY_LEFT || code == KEY_RIGHT {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if state.tabs[ii].archived || session.layout.focus != FOCUS_EDITOR { return false }
+            apply_raw_word_move(mut state, ii, code == KEY_LEFT, shift)
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
+            return true
+        }
+        if code == KEY_BACKSPACE || code == KEY_DELETE {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            if !editor_accepts_input(state) || session.layout.focus != FOCUS_EDITOR { return false }
+            apply_word_delete(mut state, ii, code == KEY_BACKSPACE)
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
+            return true
+        }
+        if code == KEY_HOME || code == KEY_END {
+            let idx = active_tab_index(state)
+            if idx is .None { return false }
+            let .Some(ii) = idx else { return false }
+            let text = state.tabs[ii].buffer.text.clone()
+            let caret = if code == KEY_HOME { 0u64 } else { text.len() }
+            if shift {
+                state.tabs[ii].buffer.set_selection(state.tabs[ii].buffer.cursor_start, caret)
+            } else {
+                state.tabs[ii].buffer.set_selection(caret, caret)
+            }
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
+            return true
+        }
+        return false
+    }
+    if (mods & MOD_ALT) != 0u32 || (mods & MOD_SUPER) != 0u32 {
         return false
     }
     if code == KEY_F2 {
         dispatch_cmd(mut state, marklight.domain.Command.StartRenameActive)
+        sync_focus(mut session, state)
         return true
     }
-    if editor_accepts_input(state) && session.layout.editor_focused {
-        let idx = active_tab_index(state)
-        if idx is .None {
-            return false
-        }
-        let .Some(i) = idx else { return false }
+    let idx = active_tab_index(state)
+    if idx is .None {
+        return false
+    }
+    let .Some(i) = idx else { return false }
+    let accepts = editor_accepts_input(state)
+    if session.layout.focus == FOCUS_EDITOR {
         if code == KEY_BACKSPACE {
+            if !accepts { return false }
             apply_raw_backspace(mut state, i)
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
             return true
         }
         if code == KEY_DELETE {
+            if !accepts { return false }
             apply_raw_delete(mut state, i)
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
             return true
         }
         if code == KEY_ENTER {
+            if !accepts { return false }
+            session.layout.goal_x = -1
             if marklight.app.apply_task_enter(mut state) {
+                ensure_caret_visible(mut session, state, host)
                 return true
             }
             apply_text_input(mut state, "\n")
+            ensure_caret_visible(mut session, state, host)
             return true
         }
-        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN || code == KEY_HOME || code == KEY_END {
+        if code == KEY_TAB {
+            if !accepts { return false }
+            session.layout.goal_x = -1
+            apply_text_input(mut state, "  ")
+            ensure_caret_visible(mut session, state, host)
+            return true
+        }
+        if code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END {
             apply_raw_move(mut state, i, code, shift)
+            session.layout.goal_x = -1
+            ensure_caret_visible(mut session, state, host)
+            return true
+        }
+        if code == KEY_UP || code == KEY_DOWN {
+            if !accepts { return false }
+            let delta: i64 = if code == KEY_UP { -1i64 } else { 1i64 }
+            apply_raw_vertical(mut session, mut state, i, delta, shift, host)
+            ensure_caret_visible(mut session, state, host)
             return true
         }
         if code == KEY_PAGEUP || code == KEY_PAGEDOWN {
-            let step = session.layout.ed_content_h - session.layout.ed_line_h
-            let delta = if code == KEY_PAGEUP { -step } else { step }
-            let next = session.layout.scroll_y + delta
-            if next < 0 {
-                next = 0
-            }
-            let line_h = session.layout.ed_line_h
-            let total = session.layout.ed_line_count.to_i32()
-            let max_scroll = session.layout.ed_pad_y * 2 + total * line_h - session.layout.ed_content_h
-            if max_scroll < 0 {
-                max_scroll = 0
-            }
-            if next > max_scroll {
-                next = max_scroll
-            }
-            session.layout.scroll_y = next
+            if !accepts { return false }
+            let row_h: i32 = if session.cache.valid && session.cache.rows.len() > 0u64 { session.cache.rows[0].h } else { lay_row_h(session.layout) }
+            let page_rows = (session.layout.ed_content_h / (if row_h < 12 { 12 } else { row_h })).to_i64()
+            if page_rows < 1i64 { page_rows = 1i64 }
+            let delta: i64 = if code == KEY_PAGEUP { -page_rows } else { page_rows }
+            apply_raw_vertical(mut session, mut state, i, delta, shift, host)
+            ensure_caret_visible(mut session, state, host)
             return true
         }
-        return false
     }
     false
 }
 
-pub fn handle_event(mut session: UiSession, mut state: marklight.domain.AppState, ev: UiEvent) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn lay_row_h(lay: UiLayout) -> i32 {
+    if lay.ed_line_h < 12 { 24 } else { lay.ed_line_h }
+}
+
+pub fn handle_event(mut session: UiSession, mut state: marklight.domain.AppState, ev: UiEvent) -> bool needs { std.sys.Env, std.sys.Fs, MlHost } {
+    let host = session.host_handle
     if ev.kind == EV_RESIZE {
         session.layout.width = ev.a
         session.layout.height = ev.b
@@ -2506,20 +4248,96 @@ pub fn handle_event(mut session: UiSession, mut state: marklight.domain.AppState
         session.close_requested = true
         return true
     }
+    if ev.kind == EV_MOUSE_LEAVE {
+        let had = session.layout.pointer_valid || session.layout.hovered_hit >= 0i64
+        session.layout.pointer_valid = false
+        session.layout.hovered_hit = -1i64
+        session.layout.hover_op = HIT_NONE
+        session.layout.hover_num = 0u64
+        session.layout.hover_num2 = 0u64
+        session.layout.hover_arg = 0u64
+        session.layout.dragging_editor = false
+        return had
+    }
     if ev.kind == EV_MOUSE_MOVE {
         session.layout.pointer_x = ev.a
         session.layout.pointer_y = ev.b
         session.layout.pointer_valid = true
+        if session.layout.dragging_editor {
+            let idx = active_tab_index(state)
+            if idx is .Some(_) {
+                let .Some(i) = idx else { return false }
+                if !state.tabs[i].archived {
+                    match editor_model_at_point(mut session, mut state, host, ev.a, ev.b) {
+                        .Some(m) => {
+                            if state.tabs[i].buffer.cursor_end != m {
+                                let anchor = state.tabs[i].buffer.cursor_start
+                                state.tabs[i].buffer.set_selection(anchor, m)
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            return false
+        }
+        let ov = overlay_is_open(state)
+        let new_idx: i64 = match hit_test_index(session, ev.a, ev.b, ov) {
+            .Some(i) => i.to_i64(),
+            .None => -1i64,
+        }
+        if new_idx != session.layout.hovered_hit {
+            session.layout.hovered_hit = new_idx
+            if new_idx >= 0i64 {
+                let h = session.frame.hits[new_idx.to_u64()]
+                session.layout.hover_op = h.op
+                session.layout.hover_num = h.num
+                session.layout.hover_num2 = h.num2
+                session.layout.hover_arg = str_hash(h.arg.clone())
+            } else {
+                session.layout.hover_op = HIT_NONE
+                session.layout.hover_num = 0u64
+                session.layout.hover_num2 = 0u64
+                session.layout.hover_arg = 0u64
+            }
+            return true
+        }
         return false
     }
     if ev.kind == EV_MOUSE_DOWN {
         let btn = (ev.mods >> 8u32) & 7u32
+        session.layout.pointer_x = ev.a
+        session.layout.pointer_y = ev.b
+        session.layout.pointer_valid = true
+        if btn == 2u32 {
+            return handle_middle_click(mut session, mut state, ev.a, ev.b)
+        }
         if btn != 1u32 {
             return false
         }
-        return handle_click(mut session, mut state, ev.a, ev.b)
+        // Multi-click detection.
+        let dx = ev.a - session.layout.last_click_x
+        let dy = ev.b - session.layout.last_click_y
+        let adx = if dx < 0 { -dx } else { dx }
+        let ady = if dy < 0 { -dy } else { dy }
+        if adx <= 4 && ady <= 4 {
+            session.layout.click_count += 1u64
+        } else {
+            session.layout.click_count = 1u64
+        }
+        session.layout.last_click_x = ev.a
+        session.layout.last_click_y = ev.b
+        session.layout.drag_button = 1u32
+        return handle_click(mut session, mut state, ev.a, ev.b, ev.mods)
     }
     if ev.kind == EV_MOUSE_UP {
+        if session.layout.dragging_editor {
+            session.layout.dragging_editor = false
+            session.layout.drag_button = 0u32
+            return true
+        }
+        session.layout.drag_button = 0u32
         return false
     }
     if ev.kind == EV_SCROLL {
@@ -2539,8 +4357,10 @@ pub fn handle_event(mut session: UiSession, mut state: marklight.domain.AppState
             input_insert(mut state.base_dir_input, text)
             return true
         }
-        if editor_accepts_input(state) && session.layout.editor_focused {
+        if editor_accepts_input(state) && session.layout.focus == FOCUS_EDITOR {
+            session.layout.goal_x = -1
             apply_text_input(mut state, text)
+            ensure_caret_visible(mut session, state, host)
             return true
         }
         return false
@@ -2578,6 +4398,36 @@ priv fn status_has_expiry(state: marklight.domain.AppState) -> bool {
     }
 }
 
+priv fn cursor_shape_for(session: UiSession, state: marklight.domain.AppState, x: i32, y: i32) -> u32 {
+    let ov = overlay_is_open(state)
+    match hit_test_index(session, x, y, ov) {
+        .Some(i) => {
+            let h = session.frame.hits[i]
+            if h.op == HIT_NONE {
+                return CURSOR_DEFAULT
+            }
+            if h.op == HIT_FOCUS_EDITOR || h.op == HIT_FOCUS_INPUT {
+                return CURSOR_TEXT
+            }
+            if h.op == HIT_TOGGLE_TASK || h.op == HIT_OPEN_LINK {
+                return CURSOR_POINTER
+            }
+            CURSOR_POINTER
+        }
+        .None => {
+            let lay = session.layout
+            if !ov && x >= lay.ed_x && x < lay.ed_x + lay.ed_w && y >= lay.ed_content_y && y < lay.ed_content_y + lay.ed_content_h {
+                if active_tab_index(state) is .Some(i) {
+                    if !state.tabs[i].archived {
+                        return CURSOR_TEXT
+                    }
+                }
+            }
+            CURSOR_DEFAULT
+        }
+    }
+}
+
 priv fn paint(host: u64, session: UiSession, bg: u32) needs { marklight.ui.MlHost } {
     MlHost.ml_host_begin_frame(host, bg)
     for op in session.frame.ops {
@@ -2593,7 +4443,13 @@ priv fn paint(host: u64, session: UiSession, bg: u32) needs { marklight.ui.MlHos
             }
             .Text { x, y, text, size, face, color } => {
                 let bytes = std.bytes.of_str(text)
-                let _ = MlHost.ml_host_draw_text(host, x, y, bytes, size.to_f32(), face, color)
+                let _ = MlHost.ml_host_draw_text(host, x, y, bytes, size, face, color)
+            }
+            .Line { x0, y0, x1, y1, thickness, color } => {
+                MlHost.ml_host_draw_line(host, x0, y0, x1, y1, thickness, color)
+            }
+            .Icon { icon_id, x, y, size, color } => {
+                MlHost.ml_host_draw_icon(host, icon_id, x, y, size, color)
             }
         }
     }
@@ -2621,9 +4477,13 @@ pub fn run_desktop(move state: marklight.domain.AppState) -> u8 needs { std.sys.
         h = 760
     }
     let session = UiSession.new(w, h)
+    session.host_handle = host
     render_frame(mut session, st, w, h)
     let bg0 = argb_rgb(st.theme_colors.editor_bg)
     paint(host, session, bg0)
+    let last_cursor: u32 = 99u32
+    MlHost.ml_host_set_cursor(host, CURSOR_DEFAULT)
+    last_cursor = CURSOR_DEFAULT
 
     let events: Vec<MlEvent> = []
     let ei: u64 = 0
@@ -2665,6 +4525,15 @@ pub fn run_desktop(move state: marklight.domain.AppState) -> u8 needs { std.sys.
             let _ = marklight.app.on_close_request(mut st)
             running = false
             break
+        }
+        let want_cursor = if session.layout.pointer_valid {
+            cursor_shape_for(session, st, session.layout.pointer_x, session.layout.pointer_y)
+        } else {
+            CURSOR_DEFAULT
+        }
+        if want_cursor != last_cursor {
+            last_cursor = want_cursor
+            MlHost.ml_host_set_cursor(host, want_cursor)
         }
         if redraw {
             let rw = session.layout.width
