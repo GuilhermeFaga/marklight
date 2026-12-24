@@ -5,7 +5,6 @@
     @media (prefers-color-scheme: dark) {
       svg { fill: #e6edf3; }
       .rust { fill: #ffb642; }
-      .blood { fill: #e6edf3; }
       .stripe { fill: #ffa726; }
     }
   </style>
@@ -36,8 +35,8 @@
   </g>
   <!-- Each Rust bar is 220 units. Blood width = 220 × Blood / Rust. -->
   <g transform="translate(235 70)" stroke-width="7">
-    <path stroke="url(#rust)" d="M0 0h220M0 48h220M0 96h220M0 144h220M0 192h220M0 240h220"/>
-    <path stroke="#dc1f3a" d="M0 12h11.46M0 60h28.55M0 108h18.33M0 156h12.50M0 204h25.94M0 252h7.47"/>
+    <path stroke="#dc1f3a" d="M0 0h11.46M0 48h28.55M0 96h18.33M0 144h12.50M0 192h25.94M0 240h7.47"/>
+    <path stroke="url(#rust)" d="M0 12h220M0 60h220M0 108h220M0 156h220M0 204h220M0 252h220"/>
   </g>
   <g text-anchor="end" font-family="DejaVu Sans Mono, monospace" transform="translate(0 82)">
     <g transform="translate(598)" class="rust" fill="#975300">
@@ -48,7 +47,7 @@
       <text y="192">106.28 MiB</text>
       <text y="240">82.5%</text>
     </g>
-    <g transform="translate(745)" class="blood" font-weight="bold" fill="#dc1f3a">
+    <g transform="translate(745)" font-size="19" font-weight="bold" fill="#dc1f3a">
       <text>1.39 MiB</text>
       <text y="48">3.48 MiB</text>
       <text y="96">1</text>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 262 76" width="262" height="76">
   <title>Marklight</title>
-  <rect width="262" height="76" rx="16" fill="#141624" fill-opacity=".92"/>
+  <rect width="262" height="76" rx="16" fill="#141624" fill-opacity=".65"/>
   <rect x="21" y="16" width="4" height="44" rx="2" fill="#dc1f3a"/>
   <g fill="#f5f6ff" fill-rule="evenodd" transform="translate(36 20)">
     <path d="M0 32V0h7l10 18L27 0h7v32h-6V10L19 26h-4L6 10v22Z"/>
