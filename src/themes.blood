@@ -1,0 +1,1471 @@
+/// Marklight theming engine: 8 built-in Base16 schemes, Base16 YAML drop-in
+/// parsing, WCAG contrast remediation, colour/kit derivation and the read-only
+/// Omarchy theme/geometry adapter (Quattro `.lua` + Classic `.conf`).
+/// Mirrors the Rust reference `src/themes/{builtins,parser,mod,kit,omarchy}.rs`.
+namespace marklight.themes
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv struct TmErr {
+    pub message: str,
+}
+
+priv fn tm_rgb(r: u8, g: u8, b: u8) -> marklight.domain.Rgb {
+    marklight.domain.rgb(r, g, b)
+}
+
+priv fn tm_hex_u8(s: str) -> Option<u8> {
+    if s.len() != 2 { return .None }
+    let hi: u8 = s.byte(0)
+    let lo: u8 = s.byte(1)
+    let h = if hi >= '0' && hi <= '9' { hi - '0' } else if hi >= 'a' && hi <= 'f' { hi - 'a' + 10 } else if hi >= 'A' && hi <= 'F' { hi - 'A' + 10 } else { return .None }
+    let l = if lo >= '0' && lo <= '9' { lo - '0' } else if lo >= 'a' && lo <= 'f' { lo - 'a' + 10 } else if lo >= 'A' && lo <= 'F' { lo - 'A' + 10 } else { return .None }
+    .Some((h << 4) | l)
+}
+
+priv fn tm_is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn tm_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Base16 schemes
+// ---------------------------------------------------------------------------
+
+/// All eight built-in Base16 themes, matching the Rust reference `builtins.rs`.
+pub fn builtins() -> Vec<marklight.domain.ThemeDefinition> {
+    let themes: Vec<marklight.domain.ThemeDefinition> = Vec.new()
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "catppuccin-mocha",
+        "Catppuccin Mocha",
+        "Catppuccin",
+        [
+            tm_rgb(0x1e, 0x1e, 0x2e), tm_rgb(0x18, 0x18, 0x25), tm_rgb(0x31, 0x32, 0x44), tm_rgb(0x45, 0x47, 0x5a),
+            tm_rgb(0x58, 0x5b, 0x70), tm_rgb(0xcd, 0xd6, 0xf4), tm_rgb(0xf5, 0xe0, 0xdc), tm_rgb(0xb4, 0xbe, 0xfe),
+            tm_rgb(0xf3, 0x8b, 0xa8), tm_rgb(0xfa, 0xb3, 0x87), tm_rgb(0xf9, 0xe2, 0xaf), tm_rgb(0xa6, 0xe3, 0xa1),
+            tm_rgb(0x94, 0xe2, 0xd5), tm_rgb(0x89, 0xb4, 0xfa), tm_rgb(0xcb, 0xa6, 0xf7), tm_rgb(0xf2, 0xcd, 0xcd),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "catppuccin-latte",
+        "Catppuccin Latte",
+        "Catppuccin",
+        [
+            tm_rgb(0xef, 0xf1, 0xf5), tm_rgb(0xe6, 0xe9, 0xef), tm_rgb(0xcc, 0xd0, 0xda), tm_rgb(0xbc, 0xc0, 0xcc),
+            tm_rgb(0xac, 0xb0, 0xbe), tm_rgb(0x4c, 0x4f, 0x69), tm_rgb(0xdc, 0x8a, 0x78), tm_rgb(0x72, 0x87, 0xfd),
+            tm_rgb(0xd2, 0x0f, 0x39), tm_rgb(0xfe, 0x64, 0x0b), tm_rgb(0xdf, 0x8e, 0x1d), tm_rgb(0x40, 0xa0, 0x2b),
+            tm_rgb(0x17, 0x92, 0x99), tm_rgb(0x1e, 0x66, 0xf5), tm_rgb(0x88, 0x39, 0xef), tm_rgb(0xdd, 0x78, 0x78),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "tokyo-night-dark",
+        "Tokyo Night Dark",
+        "enkia",
+        [
+            tm_rgb(0x1a, 0x1b, 0x26), tm_rgb(0x16, 0x16, 0x1e), tm_rgb(0x2f, 0x35, 0x49), tm_rgb(0x44, 0x4b, 0x6a),
+            tm_rgb(0x78, 0x7c, 0x99), tm_rgb(0xa9, 0xb1, 0xd6), tm_rgb(0xcb, 0xcc, 0xd1), tm_rgb(0xd5, 0xd6, 0xdb),
+            tm_rgb(0xc0, 0xca, 0xf5), tm_rgb(0xa9, 0xb1, 0xd6), tm_rgb(0x0d, 0xb9, 0xd7), tm_rgb(0x9e, 0xce, 0x6a),
+            tm_rgb(0xb4, 0xf9, 0xf8), tm_rgb(0x2a, 0xc3, 0xde), tm_rgb(0xbb, 0x9a, 0xf7), tm_rgb(0xf7, 0x76, 0x8e),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "gruvbox-dark-medium",
+        "Gruvbox Dark Medium",
+        "morhetz",
+        [
+            tm_rgb(0x28, 0x28, 0x28), tm_rgb(0x3c, 0x38, 0x36), tm_rgb(0x50, 0x49, 0x45), tm_rgb(0x66, 0x5c, 0x54),
+            tm_rgb(0xbd, 0xae, 0x93), tm_rgb(0xd5, 0xc4, 0xa1), tm_rgb(0xeb, 0xdb, 0xb2), tm_rgb(0xfb, 0xf1, 0xc7),
+            tm_rgb(0xfb, 0x49, 0x34), tm_rgb(0xfe, 0x80, 0x19), tm_rgb(0xfa, 0xbd, 0x2f), tm_rgb(0xb8, 0xbb, 0x26),
+            tm_rgb(0x8e, 0xc0, 0x7c), tm_rgb(0x83, 0xa5, 0x98), tm_rgb(0xd3, 0x86, 0x9b), tm_rgb(0xd6, 0x5d, 0x0e),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "nord",
+        "Nord",
+        "Arctic Ice Studio",
+        [
+            tm_rgb(0x2e, 0x34, 0x40), tm_rgb(0x3b, 0x42, 0x52), tm_rgb(0x43, 0x4c, 0x5e), tm_rgb(0x4c, 0x56, 0x6a),
+            tm_rgb(0xd8, 0xde, 0xe9), tm_rgb(0xe5, 0xe9, 0xf0), tm_rgb(0xec, 0xef, 0xf4), tm_rgb(0x8f, 0xbc, 0xbb),
+            tm_rgb(0xbf, 0x61, 0x6a), tm_rgb(0xd0, 0x87, 0x70), tm_rgb(0xeb, 0xcb, 0x8b), tm_rgb(0xa3, 0xbe, 0x8c),
+            tm_rgb(0x88, 0xc0, 0xd0), tm_rgb(0x81, 0xa1, 0xc1), tm_rgb(0xb4, 0x8e, 0xad), tm_rgb(0x5e, 0x81, 0xac),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "dracula",
+        "Dracula",
+        "Zeno Rocha",
+        [
+            tm_rgb(0x28, 0x2a, 0x36), tm_rgb(0x21, 0x22, 0x2c), tm_rgb(0x44, 0x47, 0x5a), tm_rgb(0x62, 0x72, 0xa4),
+            tm_rgb(0x9e, 0xa8, 0xc7), tm_rgb(0xf8, 0xf8, 0xf2), tm_rgb(0xf8, 0xf8, 0xf2), tm_rgb(0xff, 0xff, 0xff),
+            tm_rgb(0xff, 0x55, 0x55), tm_rgb(0xff, 0xb8, 0x6c), tm_rgb(0xf1, 0xfa, 0x8c), tm_rgb(0x50, 0xfa, 0x7b),
+            tm_rgb(0x8b, 0xe9, 0xfd), tm_rgb(0xbd, 0x93, 0xf9), tm_rgb(0xff, 0x79, 0xc6), tm_rgb(0x99, 0x33, 0x33),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "rose-pine",
+        "Rosé Pine",
+        "Rosé Pine",
+        [
+            tm_rgb(0x19, 0x17, 0x24), tm_rgb(0x1f, 0x1d, 0x2e), tm_rgb(0x26, 0x23, 0x3a), tm_rgb(0x6e, 0x6a, 0x86),
+            tm_rgb(0x90, 0x8c, 0xaa), tm_rgb(0xe0, 0xde, 0xf4), tm_rgb(0xe0, 0xde, 0xf4), tm_rgb(0x52, 0x4f, 0x67),
+            tm_rgb(0xeb, 0x6f, 0x92), tm_rgb(0xf6, 0xc1, 0x77), tm_rgb(0xeb, 0xbc, 0xba), tm_rgb(0x31, 0x74, 0x8f),
+            tm_rgb(0x9c, 0xcf, 0xd8), tm_rgb(0xc4, 0xa7, 0xe7), tm_rgb(0xf6, 0xc1, 0x77), tm_rgb(0x52, 0x4f, 0x67),
+        ],
+    ))
+    themes.push(marklight.domain.ThemeDefinition.new(
+        "kanagawa",
+        "Kanagawa",
+        "rebelot",
+        [
+            tm_rgb(0x1f, 0x1f, 0x28), tm_rgb(0x16, 0x16, 0x1d), tm_rgb(0x22, 0x32, 0x49), tm_rgb(0x54, 0x54, 0x6d),
+            tm_rgb(0x72, 0x71, 0x69), tm_rgb(0xdc, 0xd7, 0xba), tm_rgb(0xc8, 0xc0, 0x93), tm_rgb(0x71, 0x7c, 0x7c),
+            tm_rgb(0xc3, 0x40, 0x43), tm_rgb(0xff, 0xa0, 0x66), tm_rgb(0xc0, 0xa3, 0x6e), tm_rgb(0x76, 0x94, 0x6a),
+            tm_rgb(0x6a, 0x95, 0x89), tm_rgb(0x7e, 0x9c, 0xd8), tm_rgb(0x95, 0x7f, 0xb8), tm_rgb(0xd2, 0x7e, 0x99),
+        ],
+    ))
+    themes
+}
+
+// ---------------------------------------------------------------------------
+// Base16 YAML drop-in parser
+// ---------------------------------------------------------------------------
+
+/// A Base16 YAML parse failure with a human-readable message.
+pub struct ThemeParseError {
+    pub message: str,
+}
+
+/// Strip a single trailing quote-free scalar rule: quoted values may have an
+/// inline `#` comment, unquoted values stop at whitespace-preceded `#`.
+priv fn tm_scalar(input: str) -> str fails { ThemeParseError } {
+    let value = input.trim()
+    if value.len() == 0 { return "" }
+    let first = value.byte(0)
+    if first == '\'' || first == '"' {
+        let body_start: u64 = 1
+        let found = tm_find_byte_opt(value, first, body_start)
+        let .Some(idx) = found else { fail ThemeParseError { message: "unterminated quote" }; return "" }
+        let body = value[body_start..idx]
+        let tail = value[idx + 1..value.len()].trim()
+        if tail.len() > 0 && !tail.starts_with("#") {
+            fail ThemeParseError { message: "unexpected text after quoted value" }
+            return ""
+        }
+        return body.clone()
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == '#' && i > 0 {
+            let prev: u8 = value.byte(i - 1)
+            if prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' || prev == 0x0b || prev == 0x0c {
+                return value[0..i].trim().clone()
+            }
+        }
+        i += 1
+    }
+    value.clone()
+}
+
+priv fn tm_find_byte_opt(s: str, b: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Parse one Base16 colour scalar (`#rrggbb` or `rrggbb`, six hex digits).
+priv fn tm_color(value: str) -> marklight.domain.Rgb fails { ThemeParseError } {
+    let parsed = tm_scalar(value)?
+    let hex = if parsed.starts_with("#") { parsed[1..parsed.len()].clone() } else { parsed }
+    if hex.len() != 6 {
+        fail ThemeParseError { message: "expected six hexadecimal digits" }
+        return tm_rgb(0, 0, 0)
+    }
+    let i: u64 = 0
+    while i < 6 {
+        if !tm_is_hex_digit(hex.byte(i)) {
+            fail ThemeParseError { message: "expected six hexadecimal digits" }
+            return tm_rgb(0, 0, 0)
+        }
+        i += 1
+    }
+    let r = tm_hex_u8(hex[0..2]) ?? 0
+    let g = tm_hex_u8(hex[2..4]) ?? 0
+    let b = tm_hex_u8(hex[4..6]) ?? 0
+    tm_rgb(r, g, b)
+}
+
+/// Parse a Base16 YAML subset matching the Rust reference `parser.rs` one-to-one.
+pub fn parse_base16_yaml(id: str, yaml: str) -> marklight.domain.ThemeDefinition fails { ThemeParseError } {
+    let body = if yaml.len() >= 3 && yaml.byte(0) == 0xef && yaml.byte(1) == 0xbb && yaml.byte(2) == 0xbf {
+        yaml[3..yaml.len()].clone()
+    } else {
+        yaml.clone()
+    }
+    let black = tm_rgb(0, 0, 0)
+    let palette: [marklight.domain.Rgb; 16] = [black, black, black, black, black, black, black, black, black, black, black, black, black, black, black, black]
+    let seen: [bool; 16] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let name: str = id.clone()
+    let author: str = ""
+    let in_palette: bool = false
+    let lines = body.lines()
+    let n: u64 = 0
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") || trimmed == "---" || trimmed == "..." {
+            n += 1
+            continue
+        }
+        let nested = line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t' || line.byte(0) == 0x0b || line.byte(0) == 0x0c)
+        if !nested { in_palette = false }
+        if nested && !in_palette {
+            n += 1
+            continue
+        }
+        let pair = try {
+            trimmed.split_once(":")?
+        } catch {
+            std.NotFound { .. } => {
+                fail ThemeParseError { message: "line ${n + 1}: expected key: value" }
+                return marklight.domain.ThemeDefinition.default()
+            }
+        }
+        let key = pair.before.trim()
+        let value = pair.after
+        if nested {
+            if key.starts_with("base0") && key.len() == 6 {
+                let idx_opt = tm_nibble(key.byte(5))
+                let .Some(idx) = idx_opt else {
+                    fail ThemeParseError { message: "invalid slot $key" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+                if idx >= 16 {
+                    fail ThemeParseError { message: "invalid slot $key" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+                if seen[idx] {
+                    fail ThemeParseError { message: "duplicate $key" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+                let color = try {
+                    tm_color(value)?
+                } catch {
+                    e => {
+                        fail ThemeParseError { message: "$key: ${e.message}" }
+                        return marklight.domain.ThemeDefinition.default()
+                    }
+                }
+                palette[idx] = color
+                seen[idx] = true
+            }
+        } else {
+            if key == "palette" {
+                in_palette = true
+            } else if key == "system" {
+                let s = tm_scalar(value)?
+                if std.text.ascii_lower_str(s) != "base16" {
+                    fail ThemeParseError { message: "expected system: base16" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+            } else if key == "scheme" || key == "name" {
+                name = tm_scalar(value)?
+            } else if key == "author" {
+                author = tm_scalar(value)?
+            } else if key.starts_with("base0") && key.len() == 6 {
+                let idx_opt = tm_nibble(key.byte(5))
+                let .Some(idx) = idx_opt else {
+                    fail ThemeParseError { message: "invalid slot $key" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+                if seen[idx] {
+                    fail ThemeParseError { message: "duplicate $key" }
+                    return marklight.domain.ThemeDefinition.default()
+                }
+                let color = try {
+                    tm_color(value)?
+                } catch {
+                    e => {
+                        fail ThemeParseError { message: "$key: ${e.message}" }
+                        return marklight.domain.ThemeDefinition.default()
+                    }
+                }
+                palette[idx] = color
+                seen[idx] = true
+            }
+        }
+        n += 1
+    }
+    let i: u64 = 0
+    while i < 16 {
+        if !seen[i] {
+            fail ThemeParseError { message: "missing base0${tm_hex_upper(i)}" }
+            return marklight.domain.ThemeDefinition.default()
+        }
+        i += 1
+    }
+    marklight.domain.ThemeDefinition { id: id.clone(), name: name, author: author, palette: palette }
+}
+
+priv fn tm_hex_upper(n: u64) -> str {
+    let digit: u8 = if n < 10 { '0' + n.to_u8() } else { 'A' + (n - 10).to_u8() }
+    let s: str = ""
+    std.text.push_scalar(mut s, digit.to_u32())
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Discovery and resolution
+// ---------------------------------------------------------------------------
+
+/// Result of scanning the themes directory for Base16 drop-ins.
+pub struct ThemeDiscovery {
+    pub themes: Vec<marklight.domain.ThemeDefinition>,
+    pub errors: Vec<str>,
+}
+
+priv fn tm_extension(name: str) -> Option<str> {
+    let i: u64 = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 { return .None }
+            return .Some(name[i + 1..name.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn tm_stem(name: str) -> Option<str> {
+    let i: u64 = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' && i > 0 {
+            return .Some(name[0..i].clone())
+        }
+    }
+    if name.len() > 0 { return .Some(name.clone()) }
+    .None
+}
+
+priv fn tm_is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        (std.sys.Fs.stat(path)?).kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Discover built-ins plus `*.yaml`/`*.yml` drop-ins, sorted lexicographically.
+/// Per-file parse errors are isolated in `errors`.
+pub fn discover_themes(themes_dir: str) -> ThemeDiscovery needs { std.sys.Fs } {
+    let themes = builtins()
+    let errors: Vec<str> = Vec.new()
+    let entries = try {
+        std.sys.Fs.list(themes_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return ThemeDiscovery { themes: themes, errors: errors }
+            }
+            errors.push("$themes_dir: ${kind.message()}")
+            return ThemeDiscovery { themes: themes, errors: errors }
+        }
+    }
+    let names: Vec<str> = Vec.new()
+    for entry in entries {
+        let name = entry.name.clone()
+        let ext_opt = tm_extension(name)
+        if ext_opt is .Some(ext) {
+            if ext == "yaml" || ext == "yml" {
+                let path = std.path.join(themes_dir, name)
+                if tm_is_file(path) {
+                    names.push(name)
+                }
+            }
+        }
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(themes_dir, name)
+        let id_opt = tm_stem(name)
+        let .Some(id) = id_opt else {
+            errors.push("$path: invalid theme id")
+            continue
+        }
+        let read = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                errors.push("$path: ${kind.message()}")
+                continue
+            }
+            std.Malformed { .. } => {
+                errors.push("$path: invalid utf-8")
+                continue
+            }
+        }
+        let parsed = try {
+            parse_base16_yaml(id, read)?
+        } catch {
+            e => {
+                errors.push("$path: ${e.message}")
+                continue
+            }
+        }
+        let replaced: bool = false
+        let i: u64 = 0
+        let count = themes.len()
+        while i < count {
+            if themes[i].id == id {
+                themes[i] = parsed.clone()
+                replaced = true
+                break
+            }
+            i += 1
+        }
+        if !replaced {
+            themes.push(parsed)
+        }
+    }
+    ThemeDiscovery { themes: themes, errors: errors }
+}
+
+/// Find theme `id`, falling back to `catppuccin-mocha`, then the first theme.
+pub fn resolve_theme(themes: [marklight.domain.ThemeDefinition], id: str) -> marklight.domain.ThemeDefinition {
+    for t in themes {
+        if t.id == id {
+            return t.clone()
+        }
+    }
+    for t in themes {
+        if t.id == marklight.domain.DEFAULT_THEME_ID {
+            return t.clone()
+        }
+    }
+    if themes.len() > 0 {
+        return themes[0].clone()
+    }
+    marklight.domain.ThemeDefinition.default()
+}
+
+// ---------------------------------------------------------------------------
+// WCAG contrast and theme colour derivation
+// ---------------------------------------------------------------------------
+
+priv fn tm_linear(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Relative luminance of an sRGB colour (WCAG 2.x linearization).
+pub fn luminance(c: marklight.domain.Rgb) -> f64 {
+    0.2126 * tm_linear(c.r) + 0.7152 * tm_linear(c.g) + 0.0722 * tm_linear(c.b)
+}
+
+priv fn tm_contrast_lum(a: f64, b: f64) -> f64 {
+    let hi = if a > b { a } else { b }
+    let lo = if a > b { b } else { a }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// WCAG contrast ratio between two colours (`>= 1.0`).
+pub fn contrast(a: marklight.domain.Rgb, b: marklight.domain.Rgb) -> f64 {
+    tm_contrast_lum(luminance(a), luminance(b))
+}
+
+priv fn tm_score(color: marklight.domain.Rgb, backgrounds: [marklight.domain.Rgb]) -> f64 {
+    let l = luminance(color)
+    let best: f64 = std.f64.INFINITY
+    for bg in backgrounds {
+        let ratio = tm_contrast_lum(l, luminance(bg))
+        if ratio < best { best = ratio }
+    }
+    best
+}
+
+/// Blend `color` toward `primary`, white, then black in 100 steps until it
+/// reaches `minimum` contrast against every background; else return the best seen.
+pub fn readable(color: marklight.domain.Rgb, primary: marklight.domain.Rgb, backgrounds: [marklight.domain.Rgb], minimum: f64) -> marklight.domain.Rgb {
+    let initial = tm_score(color, backgrounds)
+    if initial >= minimum { return color }
+    let best = color
+    let best_score = initial
+    let white = tm_rgb(255, 255, 255)
+    let black = tm_rgb(0, 0, 0)
+    let targets: [marklight.domain.Rgb; 3] = [primary, white, black]
+    let ti: u64 = 0
+    while ti < 3 {
+        let target = targets[ti]
+        let step: u64 = 1
+        while step <= 100 {
+            let r = ((color.r.to_u64() * (100 - step) + target.r.to_u64() * step + 50) / 100).to_u8()
+            let g = ((color.g.to_u64() * (100 - step) + target.g.to_u64() * step + 50) / 100).to_u8()
+            let b = ((color.b.to_u64() * (100 - step) + target.b.to_u64() * step + 50) / 100).to_u8()
+            let candidate = tm_rgb(r, g, b)
+            let ratio = tm_score(candidate, backgrounds)
+            if ratio >= minimum { return candidate }
+            if ratio > best_score {
+                best = candidate
+                best_score = ratio
+            }
+            step += 1
+        }
+        ti += 1
+    }
+    let _ = targets[0]
+    best
+}
+
+/// Resolve widget colours from a plain Base16 theme.
+pub fn compute_colors(theme: marklight.domain.ThemeDefinition) -> marklight.domain.ThemeColors {
+    let p = theme.palette
+    let editor = luminance(p[0])
+    let sidebar = luminance(p[1])
+    let text_muted = readable(p[4], p[5], [p[0], p[1]], 3.0)
+    let sidebar_bg = p[1]
+    if tm_contrast_lum(luminance(text_muted), editor) < 3.0 || tm_contrast_lum(luminance(text_muted), sidebar) < 3.0 {
+        text_muted = readable(p[4], p[5], [p[0]], 3.0)
+        sidebar_bg = p[0]
+    }
+    let text_primary = readable(p[5], p[5], [p[0]], 4.5)
+    let text_strong = readable(p[6], p[5], [p[0]], 4.5)
+    let text_high = readable(p[7], p[5], [p[0]], 4.5)
+    let danger = readable(p[8], p[5], [p[0]], 4.5)
+    let list_marker = readable(p[9], p[5], [p[0]], 4.5)
+    let heading = readable(p[10], p[5], [p[0]], 4.5)
+    let code_fg = readable(p[11], p[5], [p[1]], 4.5)
+    let accent = readable(p[13], p[5], [p[0]], 4.5)
+    let italic_accent = readable(p[14], p[5], [p[0]], 4.5)
+    let archived_badge = readable(p[15], p[5], [p[0]], 4.5)
+    marklight.domain.ThemeColors {
+        is_dark: editor < 0.5,
+        editor_bg: p[0],
+        sidebar_bg: sidebar_bg,
+        tab_bar_bg: p[1],
+        active_tab_bg: p[0],
+        hover_bg: p[2],
+        selection_bg: p[2],
+        border: p[2],
+        border_strong: p[3],
+        text_muted: text_muted,
+        text_primary: text_primary,
+        text_strong: text_strong,
+        text_high: text_high,
+        danger: danger,
+        list_marker: list_marker,
+        heading: heading,
+        code_fg: code_fg,
+        code_bg: p[1],
+        quote_rule: p[12],
+        accent: accent,
+        italic_accent: italic_accent,
+        archived_badge: archived_badge,
+        strike: p[3],
+    }
+}
+
+/// Resolve widget colours, applying Omarchy overrides when its snapshot id
+/// matches `theme.id` (with a `>= 4.5` contrast guard on `active_tab_bg`).
+pub fn compute_colors_for(theme: marklight.domain.ThemeDefinition, omarchy: Option<marklight.domain.OmarchySnapshot>) -> marklight.domain.ThemeColors {
+    let colors = compute_colors(theme)
+    let .Some(snapshot) = omarchy else { return colors }
+    if snapshot.definition.id != theme.id { return colors }
+    let style = snapshot.style
+    if style.border_override is .Some(v) { colors.border = v }
+    if style.border_strong_override is .Some(v) { colors.border_strong = v }
+    if style.hover_bg_override is .Some(v) { colors.hover_bg = v }
+    if style.strike_override is .Some(v) {
+        colors.strike = v
+    } else if style.border_strong_override is .Some(v) {
+        colors.strike = v
+    }
+    if style.active_tab_bg_override is .Some(v) {
+        if contrast(colors.text_primary, v) >= 4.5 {
+            colors.active_tab_bg = v
+        }
+    }
+    colors
+}
+
+// ---------------------------------------------------------------------------
+// Kit geometry metrics
+// ---------------------------------------------------------------------------
+
+/// Derive UI geometry/border tokens from resolved colours and optional Omarchy style.
+pub fn build_kit_metrics(colors: marklight.domain.ThemeColors, style: Option<marklight.domain.OmarchyStyle>) -> marklight.domain.KitMetrics {
+    let _ = colors
+    let m = marklight.domain.KitMetrics.default()
+    m.checkbox_size = marklight.domain.TASK_CHECKBOX_SIZE
+    let .Some(st) = style else {
+        m.checkbox_border_width = 1.0
+        return m
+    }
+    if st.rounding <= 0.0 {
+        m = marklight.domain.KitMetrics.square()
+        m.checkbox_size = marklight.domain.TASK_CHECKBOX_SIZE
+    } else {
+        let scale = std.f64.clamp(st.rounding / 6.0, 0.0, 2.0)
+        m.xs = 2.0 * scale
+        m.sm = 4.0 * scale
+        m.md = 6.0 * scale
+        m.lg = 8.0 * scale
+        m.xl = 10.0 * scale
+    }
+    m.control_border_width = st.control_border_width
+    m.popup_border_width = st.popup_border_width
+    m.checkbox_border_width = std.f64.clamp(st.control_border_width, 1.0, 3.0)
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Omarchy read-only theme adapter
+// ---------------------------------------------------------------------------
+
+/// Result of probing Omarchy's staged theme layout.
+pub enum OmarchyDiscovery {
+    Absent,
+    Ready { snapshot: marklight.domain.OmarchySnapshot },
+    Failed { message: str },
+}
+
+priv fn tm_absolute_or(home: str, fallback: str) -> str {
+    std.path.join(home, fallback)
+}
+
+priv fn tm_xdg_dir(var: str, home: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(var) {
+        .Some(p) => {
+            if p.starts_with("/") { p } else { tm_absolute_or(home, fallback) }
+        }
+        .None => tm_absolute_or(home, fallback),
+    }
+}
+
+/// Env-derived Omarchy roots (`HOME`, XDG dirs, `OMARCHY_PATH`).
+pub fn default_omarchy_paths() -> marklight.domain.OmarchyPaths needs { std.sys.Env, std.sys.Fs } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.starts_with("/") { h } else { "~" },
+        .None => "~",
+    }
+    let config_home = tm_xdg_dir("XDG_CONFIG_HOME", home, ".config")
+    let state_home = tm_xdg_dir("XDG_STATE_HOME", home, ".local/state")
+    let install_root = match std.sys.Env.var("OMARCHY_PATH") {
+        .Some(p) => if p.len() > 0 { p } else { tm_install_root(home) },
+        .None => tm_install_root(home),
+    }
+    marklight.domain.OmarchyPaths.new(config_home, state_home, install_root)
+}
+
+priv fn tm_install_root(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let local = std.path.join(tm_xdg_dir("XDG_DATA_HOME", home, ".local/share"), "omarchy")
+    if tm_is_dir(local) { local } else { "/usr/share/omarchy" }
+}
+
+priv fn tm_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        (std.sys.Fs.stat(path)?).kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn tm_read_name(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let trimmed = text.trim()
+        if trimmed.len() > 0 { .Some(trimmed.clone()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tm_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tm_parse_toml(text: str) -> Option<toml.Value> {
+    try {
+        .Some(toml.parse(text)?)
+    } catch {
+        toml.Error { .. } => .None,
+    }
+}
+
+priv fn tm_member(t: toml.Value, key: str) -> Option<toml.Value> {
+    match t {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn tm_contains(t: toml.Value, key: str) -> bool {
+    match t {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn tm_member_str(t: toml.Value, key: str) -> Option<str> {
+    match tm_member(t, key) {
+        .Some(v) => {
+            match v {
+                .Str { v: s } => .Some(s),
+                _ => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn tm_string_key(t: toml.Value, key: str) -> Option<str> fails { TmErr } {
+    match tm_member(t, key) {
+        .None => .None,
+        .Some(v) => {
+            match v {
+                .Str { v: s } => .Some(s),
+                _ => {
+                    fail TmErr { message: "$key: expected a string" }
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn tm_nibble_hex(s: str) -> Option<u8> {
+    let .Some(hi) = tm_nibble(s.byte(0)) else { return .None }
+    let .Some(lo) = tm_nibble(s.byte(1)) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+priv fn tm_parse_hex(hex: str, skip_first: bool) -> Option<marklight.domain.Rgb> {
+    if hex.len() != 6 && hex.len() != 8 { return .None }
+    let i: u64 = 0
+    while i < hex.len() {
+        if !tm_is_hex_digit(hex.byte(i)) { return .None }
+        i += 1
+    }
+    let start: u64 = if skip_first { 2 } else { 0 }
+    let .Some(r) = tm_nibble_hex(hex[start..start + 2]) else { return .None }
+    let .Some(g) = tm_nibble_hex(hex[start + 2..start + 4]) else { return .None }
+    let .Some(b) = tm_nibble_hex(hex[start + 4..start + 6]) else { return .None }
+    .Some(tm_rgb(r, g, b))
+}
+
+priv fn tm_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn tm_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn tm_parse_component(value: str) -> Option<u8> {
+    let v = value.trim()
+    let pct = tm_strip_suffix(v, "%")
+    let amount: f32 = 0.0
+    let scale: f32 = 1.0
+    match pct {
+        .Some(inner) => {
+            let .Some(a) = tm_parse_f32_opt(inner) else { return .None }
+            amount = a
+            scale = 2.55
+        }
+        .None => {
+            let .Some(a) = tm_parse_f32_opt(v) else { return .None }
+            amount = a
+        }
+    }
+    if !std.f32.is_finite(amount) { return .None }
+    let scaled = (amount * scale).round()
+    let clamped = std.f32.clamp(scaled, 0.0, 255.0)
+    .Some(clamped.to_u8())
+}
+
+priv fn tm_parse_f32_opt(s: str) -> Option<f32> {
+    try {
+        .Some(std.num.parse_f32(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tm_parse_color(value: str) -> Option<marklight.domain.Rgb> {
+    let v = value.trim_matches("\"'")
+    if v.len() > 2 && (v.starts_with("0x") || v.starts_with("0X")) {
+        let hex = v[2..v.len()].clone()
+        let i: u64 = 0
+        while i < hex.len() {
+            if !tm_is_hex_digit(hex.byte(i)) { return .None }
+            i += 1
+        }
+        if hex.len() == 6 { return tm_parse_hex(hex, false) }
+        if hex.len() == 8 { return tm_parse_hex(hex, true) }
+        return .None
+    }
+    let hex = if v.starts_with("#") { v[1..v.len()].clone() } else { v.clone() }
+    let direct = tm_parse_hex(hex, false)
+    if direct is .Some(c) { return .Some(c) }
+    let lower = std.text.ascii_lower_str(v)
+    let inner_full: Option<str> = if lower.starts_with("rgba(") {
+        tm_strip_suffix(lower[5..lower.len()].clone(), ")")
+    } else if lower.starts_with("rgb(") {
+        tm_strip_suffix(lower[4..lower.len()].clone(), ")")
+    } else {
+        .None
+    }
+    let .Some(raw_inner) = inner_full else { return .None }
+    let inner = raw_inner.trim()
+    if !inner.contains(",") {
+        let h = if inner.starts_with("#") { inner[1..inner.len()].clone() } else { inner.clone() }
+        return tm_parse_hex(h, false)
+    }
+    let parts = inner.split(",")
+    if parts.len() < 3 { return .None }
+    let .Some(r) = tm_parse_component(parts[0]) else { return .None }
+    let .Some(g) = tm_parse_component(parts[1]) else { return .None }
+    let .Some(b) = tm_parse_component(parts[2]) else { return .None }
+    .Some(tm_rgb(r, g, b))
+}
+
+priv fn tm_parse_gradient_first(value: str) -> Option<marklight.domain.Rgb> {
+    let direct = tm_parse_color(value)
+    if direct is .Some(c) { return .Some(c) }
+    let tokens = std.text.split_whitespace(value)
+    for token in tokens {
+        let t = token.trim_matches(",\"'")
+        if t.ends_with("deg") { continue }
+        let c = tm_parse_color(t)
+        if c is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn tm_mix(a: marklight.domain.Rgb, b: marklight.domain.Rgb, amount: f32) -> marklight.domain.Rgb {
+    let t: f32 = std.f32.clamp(amount, 0.0, 1.0)
+    let ar: f32 = a.r.to_f32()
+    let ag: f32 = a.g.to_f32()
+    let ab: f32 = a.b.to_f32()
+    let br: f32 = b.r.to_f32()
+    let bg: f32 = b.g.to_f32()
+    let bb: f32 = b.b.to_f32()
+    let r = std.f32.clamp((ar * (1.0 - t) + br * t).round(), 0.0, 255.0).to_u8()
+    let g = std.f32.clamp((ag * (1.0 - t) + bg * t).round(), 0.0, 255.0).to_u8()
+    let bl = std.f32.clamp((ab * (1.0 - t) + bb * t).round(), 0.0, 255.0).to_u8()
+    tm_rgb(r, g, bl)
+}
+
+priv fn tm_color_key(t: toml.Value, key: str) -> Option<marklight.domain.Rgb> fails { TmErr } {
+    let .Some(value) = tm_string_key(t, key)? else { return .None }
+    let parsed = tm_parse_color(value)
+    let .Some(color) = parsed else {
+        fail TmErr { message: "$key: invalid color \"$value\"" }
+        return .None
+    }
+    .Some(color)
+}
+
+priv fn tm_color_alias(t: toml.Value, keys: [str]) -> Option<marklight.domain.Rgb> fails { TmErr } {
+    for key in keys {
+        if tm_contains(t, key) {
+            return tm_color_key(t, key)?
+        }
+    }
+    .None
+}
+
+priv fn tm_gradient_key(t: toml.Value, key: str) -> Option<marklight.domain.Rgb> fails { TmErr } {
+    let .Some(value) = tm_string_key(t, key)? else { return .None }
+    let parsed = tm_parse_gradient_first(value)
+    let .Some(color) = parsed else {
+        fail TmErr { message: "$key: invalid color \"$value\"" }
+        return .None
+    }
+    .Some(color)
+}
+
+@derive(Copy)
+priv struct TmResolvedColors {
+    pub palette: [marklight.domain.Rgb; 16],
+    pub active_tab_background: Option<marklight.domain.Rgb>,
+}
+
+priv fn tm_resolve_colors(t: toml.Value) -> TmResolvedColors fails { TmErr } {
+    let .Some(background) = tm_color_alias(t, ["background", "bg", "color0"])? else {
+        fail TmErr { message: "missing background" }
+        return TmResolvedColors { palette: [tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0)], active_tab_background: .None }
+    }
+    let .Some(foreground) = tm_color_alias(t, ["foreground", "fg", "color7"])? else {
+        fail TmErr { message: "missing foreground" }
+        return TmResolvedColors { palette: [tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0)], active_tab_background: .None }
+    }
+    let blue = tm_color_alias(t, ["blue", "color4"])?
+    let accent = match tm_color_alias(t, ["accent"])? {
+        .Some(c) => c,
+        .None => match blue {
+            .Some(b) => b,
+            .None => {
+                fail TmErr { message: "missing accent" }
+                background
+            }
+        },
+    }
+    let red = tm_color_alias(t, ["red", "color1"])? ?? foreground
+    let green = tm_color_alias(t, ["green", "color2"])? ?? foreground
+    let yellow = tm_color_alias(t, ["yellow", "color3"])? ?? foreground
+    let cyan = tm_color_alias(t, ["cyan", "color6"])? ?? foreground
+    let magenta = tm_color_alias(t, ["magenta", "purple", "color5"])? ?? foreground
+    let orange = tm_color_alias(t, ["orange"])? ?? yellow
+    let black = tm_rgb(0, 0, 0)
+    let brown = match tm_color_alias(t, ["brown"])? {
+        .Some(c) => c,
+        .None => tm_mix(orange, black, 0.5),
+    }
+    let dark_background = match tm_color_alias(t, ["dark_background", "dark_bg"])? {
+        .Some(c) => c,
+        .None => tm_mix(background, black, 0.25),
+    }
+    let light_foreground = tm_color_alias(t, ["light_foreground", "light_fg"])? ?? foreground
+    let bright_foreground = tm_color_alias(t, ["bright_foreground", "bright_fg", "color15"])? ?? foreground
+    let muted = match tm_color_alias(t, ["muted"])? {
+        .Some(c) => c,
+        .None => match tm_color_alias(t, ["dark_foreground", "dark_fg", "color8"])? {
+            .Some(c) => c,
+            .None => foreground,
+        },
+    }
+    let selection = match tm_color_alias(t, ["selection"])? {
+        .Some(c) => c,
+        .None => match tm_color_alias(t, ["selection_background", "color8"])? {
+            .Some(c) => c,
+            .None => background,
+        },
+    }
+    let active_tab_background = tm_color_key(t, "active_tab_background")?
+    TmResolvedColors {
+        palette: [background, dark_background, selection, black, muted, foreground, light_foreground, bright_foreground, red, orange, yellow, green, cyan, accent, magenta, brown],
+        active_tab_background: active_tab_background,
+    }
+}
+
+@derive(Copy)
+priv struct TmShellTokens {
+    pub normal_border: Option<marklight.domain.Rgb>,
+    pub normal_border_alpha: Option<f32>,
+    pub border_width: Option<f32>,
+    pub popup_border_width: Option<f32>,
+    pub hover_fill_alpha: Option<f32>,
+    pub selected_fill_alpha: Option<f32>,
+    pub active_border: Option<marklight.domain.Rgb>,
+}
+
+priv fn tm_number_value(v: toml.Value) -> Option<f32> {
+    let n_opt: Option<f32> = match v {
+        .Int { v: n } => .Some(n.to_f32()),
+        .Float { v: f } => .Some(f.to_f32()),
+        .Str { v: s } => {
+            let spaced = s.replace(",", " ")
+            let tokens = std.text.split_whitespace(spaced)
+            if tokens.len() == 0 {
+                .None
+            } else {
+                let token = tokens[0].clone()
+                while token.ends_with("px") && token.len() >= 2 {
+                    token = token[0..token.len() - 2].clone()
+                }
+                tm_parse_f32_opt(token)
+            }
+        }
+        _ => .None,
+    }
+    match n_opt {
+        .Some(n) => if std.f32.is_finite(n) { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn tm_finite_or(value: Option<f32>, default: f32) -> f32 {
+    match value {
+        .Some(v) => if std.f32.is_finite(v) { v } else { default },
+        .None => default,
+    }
+}
+
+priv fn tm_read_f32_field(t: toml.Value, key: str) -> Option<f32> {
+    match tm_member(t, key) {
+        .Some(v) => tm_number_value(v),
+        .None => .None,
+    }
+}
+
+priv fn tm_read_shell_tokens(path: str) -> TmShellTokens needs { std.sys.Fs } {
+    let tokens = TmShellTokens {
+        normal_border: .None,
+        normal_border_alpha: .None,
+        border_width: .None,
+        popup_border_width: .None,
+        hover_fill_alpha: .None,
+        selected_fill_alpha: .None,
+        active_border: .None,
+    }
+    let text_opt = tm_read_opt(path)
+    let .Some(text) = text_opt else { return tokens }
+    let table_opt = tm_parse_toml(text)
+    let .Some(table) = table_opt else { return tokens }
+    let controls_opt = tm_member(table, "controls")
+    if controls_opt is .Some(controls) {
+        tokens.normal_border_alpha = tm_read_f32_field(controls, "normal-border-alpha")
+        tokens.border_width = tm_read_f32_field(controls, "normal-border-width")
+        tokens.hover_fill_alpha = tm_read_f32_field(controls, "hover-cursor-fill-alpha")
+        tokens.selected_fill_alpha = tm_read_f32_field(controls, "selected-fill-alpha")
+        let nb = tm_member_str(controls, "normal-border")
+        if nb is .Some(value) {
+            tokens.normal_border = tm_parse_gradient_first(value)
+        }
+    }
+    let popups_opt = tm_member(table, "popups")
+    if popups_opt is .Some(popups) {
+        tokens.popup_border_width = tm_read_f32_field(popups, "border-width")
+    }
+    let hypr_opt = tm_member(table, "hyprland")
+    if hypr_opt is .Some(hyprland) {
+        let ab = tm_member_str(hyprland, "active-border")
+        if ab is .Some(value) {
+            tokens.active_border = tm_parse_gradient_first(value)
+        }
+    }
+    tokens
+}
+
+@derive(Copy)
+priv struct TmHyprGeometry {
+    pub rounding: Option<f32>,
+    pub border_size: Option<f32>,
+    pub active_border: Option<marklight.domain.Rgb>,
+}
+
+priv fn tm_parse_finite_number(value: str) -> Option<f32> {
+    let v = value.clone()
+    while v.ends_with(",") {
+        v = v[0..v.len() - 1].clone()
+    }
+    let tokens = std.text.split_whitespace(v)
+    if tokens.len() == 0 { return .None }
+    let first = tokens[0].clone()
+    let parsed = tm_parse_f32_opt(first)
+    match parsed {
+        .Some(n) => if std.f32.is_finite(n) { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn tm_lua_expand(value: str, vars: Map<str, str>) -> str {
+    let key = value.trim()
+    match vars.lookup(key) {
+        .Some(v) => v,
+        .None => value.clone(),
+    }
+}
+
+priv fn tm_conf_expand_once(value: str, vars: Map<str, str>) -> str {
+    let parts = value.split("$")
+    let out = ""
+    if parts.len() > 0 { out = parts[0].clone() }
+    let pi: u64 = 1
+    while pi < parts.len() {
+        let part = parts[pi]
+        let end: u64 = part.len()
+        let j: u64 = 0
+        while j < part.len() {
+            let b = part.byte(j)
+            let alnum = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+            if !alnum { end = j; break }
+            j += 1
+        }
+        let name = part[0..end]
+        match vars.lookup(name) {
+            .Some(replacement) => out.push(replacement),
+            .None => {
+                out.push("$")
+                out.push(name)
+            }
+        }
+        if end < part.len() {
+            out.push(part[end..part.len()])
+        }
+        pi += 1
+    }
+    out
+}
+
+priv fn tm_conf_expand(value: str, vars: Map<str, str>) -> str {
+    let current = value.clone()
+    let pass: u64 = 0
+    while pass < 4 {
+        let next = tm_conf_expand_once(current, vars)
+        if next == current { return current }
+        if next.len() > 512 { return "" }
+        current = next
+        pass += 1
+    }
+    current
+}
+
+priv fn tm_before_marker(line: str, marker: str) -> str {
+    try {
+        let p = line.split_once(marker)?
+        p.before.clone()
+    } catch {
+        std.NotFound { .. } => line.clone(),
+    }
+}
+
+priv fn tm_split_separators(line: str, layout: marklight.domain.OmarchyLayout) -> Vec<str> {
+    let sep2 = if layout is .Quattro { "," } else { ";" }
+    let a = line.replace("{", "\n")
+    let b = a.replace("}", "\n")
+    let c = b.replace(sep2, "\n")
+    c.lines()
+}
+
+priv fn tm_apply_hypr_file(path: str, layout: marklight.domain.OmarchyLayout, mut geometry: TmHyprGeometry) -> TmHyprGeometry needs { std.sys.Fs } {
+    let text_opt = tm_read_opt(path)
+    let .Some(text) = text_opt else { return geometry }
+    let vars: Map<str, str> = Map.new()
+    let lines = text.lines()
+    for raw_line in lines {
+        let line: str = match layout {
+            .Quattro => tm_before_marker(raw_line, "--"),
+            .Classic => tm_before_marker(raw_line, "#"),
+        }
+        let statements = tm_split_separators(line, layout)
+        for statement in statements {
+            let pair = try { statement.split_once("=")? } catch { std.NotFound { .. } => { continue } }
+            let key = pair.before.trim()
+            let value = pair.after.trim()
+            match layout {
+                .Classic => {
+                    if key.starts_with("$") {
+                        let name = key[1..key.len()].trim()
+                        if name.len() > 0 {
+                            let expanded = tm_conf_expand(value, vars)
+                            vars.insert(name.clone(), expanded)
+                        }
+                        continue
+                    }
+                }
+                .Quattro => {
+                    if key.starts_with("local ") {
+                        let name = key[6..key.len()].trim()
+                        if name.len() > 0 && tm_lua_ident(name) {
+                            vars.insert(name.clone(), value.trim_matches("\"'"))
+                        }
+                        continue
+                    }
+                }
+            }
+            let expanded: str = match layout {
+                .Classic => tm_conf_expand(value, vars),
+                .Quattro => tm_lua_expand(value, vars),
+            }
+            if key == "rounding" {
+                let parsed = tm_parse_finite_number(expanded)
+                if parsed is .Some(n) { geometry.rounding = .Some(n) }
+            } else if key == "border_size" {
+                let parsed = tm_parse_finite_number(expanded)
+                if parsed is .Some(n) { geometry.border_size = .Some(n) }
+            } else if layout is .Classic && key == "col.active_border" {
+                let parsed = tm_parse_gradient_first(expanded)
+                if parsed is .Some(c) { geometry.active_border = .Some(c) }
+            } else if layout is .Quattro && key == "active_border" {
+                let parsed = tm_parse_gradient_first(expanded)
+                if parsed is .Some(c) { geometry.active_border = .Some(c) }
+            }
+        }
+    }
+    geometry
+}
+
+priv fn tm_lua_ident(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tm_read_geometry(paths: marklight.domain.OmarchyPaths, theme_dir: str, layout: marklight.domain.OmarchyLayout) -> TmHyprGeometry needs { std.sys.Fs } {
+    let geometry = TmHyprGeometry { rounding: .None, border_size: .None, active_border: .None }
+    let ext = if layout is .Quattro { "lua" } else { "conf" }
+    let install_file = std.path.join(paths.install_root, "default/hypr/looknfeel.$ext")
+    geometry = tm_apply_hypr_file(install_file, layout, mut geometry)
+    let theme_file = std.path.join(theme_dir, "hyprland.$ext")
+    geometry = tm_apply_hypr_file(theme_file, layout, mut geometry)
+    let config_file = std.path.join(paths.config_home, "hypr/looknfeel.$ext")
+    geometry = tm_apply_hypr_file(config_file, layout, mut geometry)
+    let toggles = std.path.join(paths.state_home, "omarchy/toggles/hypr")
+    let entries = try {
+        std.sys.Fs.list(toggles)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return geometry
+        }
+    }
+    let names: Vec<str> = Vec.new()
+    for entry in entries {
+        let name = entry.name.clone()
+        let ext_opt = tm_extension(name)
+        if ext_opt is .Some(e) {
+            if e == ext {
+                names.push(name)
+            }
+        }
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(toggles, name)
+        geometry = tm_apply_hypr_file(path, layout, mut geometry)
+    }
+    geometry
+}
+
+priv fn tm_title_case(slug: str) -> str {
+    let out: str = ""
+    let parts = slug.split("-")
+    let first_out: bool = true
+    let all: Vec<str> = Vec.new()
+    for p in parts {
+        let pieces = p.split("_")
+        for piece in pieces {
+            if piece.len() > 0 {
+                all.push(piece.clone())
+            }
+        }
+    }
+    for part in all {
+        if !first_out { out.push(" ") }
+        first_out = false
+        let chars_out = ""
+        let chars = part.chars()
+        let index: u64 = 0
+        for c in chars {
+            if index == 0 {
+                // Uppercase ASCII a-z; leave other scalars unchanged.
+                if c >= 97 && c <= 122 {
+                    std.text.push_scalar(mut chars_out, c - 32)
+                } else {
+                    std.text.push_scalar(mut chars_out, c)
+                }
+            } else {
+                std.text.push_scalar(mut chars_out, c)
+            }
+            index += 1
+        }
+        out.push(chars_out)
+    }
+    out
+}
+
+priv struct TmThemeSource {
+    pub dir: str,
+    pub name_path: str,
+    pub layout: marklight.domain.OmarchyLayout,
+    pub colors: str,
+}
+
+priv fn tm_read_colors(path: str) -> Option<str> needs { std.sys.Fs } fails { TmErr } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail TmErr { message: "$path: ${kind.message()}" }
+                .None
+            }
+        }
+        std.Malformed { .. } => {
+            fail TmErr { message: "$path: invalid utf-8" }
+            .None
+        }
+    }
+}
+
+priv fn tm_load_source(dir: str, name_path: str, layout: marklight.domain.OmarchyLayout) -> Option<TmThemeSource> needs { std.sys.Fs } fails { TmErr } {
+    let colors = tm_read_colors(std.path.join(dir, "colors.toml"))?
+    let .Some(text) = colors else { return .None }
+    .Some(TmThemeSource { dir: dir.clone(), name_path: name_path.clone(), layout: layout, colors: text })
+}
+
+priv fn tm_find_source(paths: marklight.domain.OmarchyPaths) -> Option<TmThemeSource> needs { std.sys.Fs } fails { TmErr } {
+    let modern_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+    let modern_name = std.path.join(paths.state_home, "omarchy/current/theme.name")
+    let modern = tm_load_source(modern_dir, modern_name, .Quattro)?
+    if modern is .Some(src) { return .Some(src) }
+    let classic_current = std.path.join(paths.config_home, "omarchy/current")
+    let classic_dir = marklight.domain.OmarchyPaths.classic_theme_dir(paths)
+    let classic_name = std.path.join(classic_current, "theme.name")
+    tm_load_source(classic_dir, classic_name, .Classic)?
+}
+
+priv struct TmBuiltTheme {
+    pub snapshot: marklight.domain.OmarchySnapshot,
+}
+
+priv fn tm_build_theme(paths: marklight.domain.OmarchyPaths, source: TmThemeSource) -> TmBuiltTheme needs { std.sys.Fs } fails { TmErr } {
+    let colors_path = std.path.join(source.dir, "colors.toml")
+    let table = try {
+        toml.parse(source.colors)?
+    } catch {
+        e => {
+            fail TmErr { message: "$colors_path: ${e.msg}" }
+            toml.Value.Table { entries: Vec.new() }
+        }
+    }
+    let resolved = try {
+        tm_resolve_colors(table)?
+    } catch {
+        e => {
+            fail TmErr { message: "$colors_path: ${e.message}" }
+            TmResolvedColors { palette: [tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0), tm_rgb(0, 0, 0)], active_tab_background: .None }
+        }
+    }
+    let active_border_color = try {
+        tm_gradient_key(table, "active_border_color")?
+    } catch {
+        e => {
+            fail TmErr { message: "$colors_path: ${e.message}" }
+            Option<marklight.domain.Rgb>.None
+        }
+    }
+    let hypr_active = try {
+        tm_gradient_key(table, "hyprland_active_border")?
+    } catch {
+        e => {
+            fail TmErr { message: "$colors_path: ${e.message}" }
+            Option<marklight.domain.Rgb>.None
+        }
+    }
+    let shell = tm_read_shell_tokens(std.path.join(source.dir, "shell.toml"))
+    let geometry = tm_read_geometry(paths, source.dir, source.layout)
+    let palette = resolved.palette
+    let background = palette[0]
+    let foreground = palette[5]
+    let accent = palette[13]
+    let rounding = std.f32.clamp(tm_finite_or(geometry.rounding, 0.0), 0.0, 64.0)
+    let window_border_width = std.f32.clamp(tm_finite_or(geometry.border_size, 2.0), 0.0, 16.0)
+    let control_border_width = std.f32.clamp(tm_finite_or(shell.border_width, 1.0), 0.0, 4.0)
+    let popup_border_width = std.f32.clamp(tm_finite_or(shell.popup_border_width, 2.0), 0.0, 4.0)
+    let active_border_color_final = match geometry.active_border {
+        .Some(c) => c,
+        .None => match active_border_color {
+            .Some(c) => c,
+            .None => match hypr_active {
+                .Some(c) => c,
+                .None => match shell.active_border {
+                    .Some(c) => c,
+                    .None => accent,
+                },
+            },
+        },
+    }
+    let border_strong = match shell.normal_border {
+        .Some(color) => tm_mix(background, color, std.f32.clamp(tm_finite_or(shell.normal_border_alpha, 0.4), 0.0, 1.0)),
+        .None => tm_mix(background, foreground, 0.4),
+    }
+    palette[3] = border_strong
+    let border = tm_mix(background, foreground, 0.18)
+    let hover_bg = tm_mix(background, foreground, std.f32.clamp(tm_finite_or(shell.hover_fill_alpha, 0.08), 0.0, 1.0))
+    let active_tab_bg = match resolved.active_tab_background {
+        .Some(c) => c,
+        .None => tm_mix(background, foreground, std.f32.clamp(tm_finite_or(shell.selected_fill_alpha, 0.18), 0.0, 1.0)),
+    }
+    let slug = tm_read_name(source.name_path) ?? "omarchy"
+    let name = if slug == "omarchy" { "Omarchy" } else { "Omarchy · ${tm_title_case(slug)}" }
+    let style = marklight.domain.OmarchyStyle {
+        rounding: rounding.to_f64(),
+        window_border_width: window_border_width.to_f64(),
+        control_border_width: control_border_width.to_f64(),
+        popup_border_width: popup_border_width.to_f64(),
+        active_border: .Some(active_border_color_final),
+        border_override: .Some(border),
+        border_strong_override: .Some(border_strong),
+        hover_bg_override: .Some(hover_bg),
+        active_tab_bg_override: .Some(active_tab_bg),
+        strike_override: .Some(border_strong),
+    }
+    let definition = marklight.domain.ThemeDefinition {
+        id: marklight.domain.OMARCHY_THEME_ID,
+        name: name,
+        author: "Omarchy",
+        palette: palette,
+    }
+    TmBuiltTheme { snapshot: marklight.domain.OmarchySnapshot.new(slug, source.layout, definition, style) }
+}
+
+/// Detect and parse the active Omarchy theme. Read-only: no commands or Lua
+/// are executed; `colors.toml`, `shell.toml` and Hyprland geometry are parsed.
+pub fn discover_omarchy(paths: marklight.domain.OmarchyPaths) -> OmarchyDiscovery needs { std.sys.Fs } {
+    let source_opt = try {
+        tm_find_source(paths)?
+    } catch {
+        e => {
+            return OmarchyDiscovery.Failed(e.message)
+        }
+    }
+    let .Some(source) = source_opt else { return .Absent }
+    let colors_path = std.path.join(source.dir, "colors.toml")
+    let built = try {
+        tm_build_theme(paths, source)?
+    } catch {
+        e => {
+            let msg = if e.message.starts_with("$colors_path:") { e.message } else { "$colors_path: ${e.message}" }
+            return OmarchyDiscovery.Failed(msg)
+        }
+    }
+    OmarchyDiscovery.Ready(built.snapshot)
+}

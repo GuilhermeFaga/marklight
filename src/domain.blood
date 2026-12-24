@@ -1,0 +1,1141 @@
+/// Core domain for Marklight: pure data, configuration, text buffers, tabs, themes
+/// snapshots, commands and shared application state. No filesystem, UI or clock access.
+///
+/// Mirrors the Rust reference `src/domain.rs`, with pure Blood replacements for
+/// `rune::TextEdit` (`TextBuffer`), `rune_kit::Kit` (`KitMetrics`), theme colour
+/// derivation (`ThemeColors`/`OmarchyStyle`) and Markdown decoration data
+/// (`LiveDecorations`).
+namespace marklight.domain
+
+/// Default note folder, before tilde expansion.
+pub const DEFAULT_BASE_DIR: str = "~/Documents/Marklight"
+/// Theme id used when configuration does not name one.
+pub const DEFAULT_THEME_ID: str = "catppuccin-mocha"
+/// Theme id owned by the Omarchy adapter.
+pub const OMARCHY_THEME_ID: str = "omarchy"
+/// Idle seconds before an edited tab is autosaved.
+pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.5
+/// Logical side of a Markdown task checkbox.
+pub const TASK_CHECKBOX_SIZE: f64 = 20.0
+
+// ---------------------------------------------------------------------------
+// Colour
+// ---------------------------------------------------------------------------
+
+/// An opaque sRGB colour.
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// An sRGB colour with an explicit alpha byte (`255` is opaque).
+@derive(Copy, Eq)
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// Build an opaque colour.
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+/// Build a colour with an explicit alpha byte.
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba { r: r, g: g, b: b, a: a }
+}
+
+/// Convert a `[0.0, 1.0]` alpha (clamped; NaN becomes `0.0`) to a byte, rounding half up.
+pub fn alpha_byte(alpha: f64) -> u8 {
+    let clamped = if alpha >= 0.0 {
+        if alpha > 1.0 { 1.0 } else { alpha }
+    } else {
+        0.0
+    }
+    (clamped * 255.0 + 0.5).to_u64().to_u8()
+}
+
+/// The same colour with the given `[0.0, 1.0]` alpha.
+pub fn Rgb.with_alpha(c: Rgb, alpha: f64) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: alpha_byte(alpha) }
+}
+
+/// The same colour with the given `[0.0, 1.0]` alpha.
+pub fn Rgba.with_alpha(c: Rgba, alpha: f64) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: alpha_byte(alpha) }
+}
+
+/// The opaque version of a colour.
+pub fn Rgb.to_rgba(c: Rgb) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: 255 }
+}
+
+/// The opaque version of an `Rgba`, discarding its alpha.
+pub fn Rgba.to_rgb(c: Rgba) -> Rgb {
+    Rgb { r: c.r, g: c.g, b: c.b }
+}
+
+// ---------------------------------------------------------------------------
+// Theme data
+// ---------------------------------------------------------------------------
+
+/// A Base16 theme: identity plus its fixed 16-slot palette (`00`..`0F`).
+pub struct ThemeDefinition {
+    pub id: str,
+    pub name: str,
+    pub author: str,
+    pub palette: [Rgb; 16],
+}
+
+/// Build a theme definition.
+pub fn ThemeDefinition.new(id: str, name: str, author: str, palette: [Rgb; 16]) -> ThemeDefinition {
+    ThemeDefinition { id: id.clone(), name: name.clone(), author: author.clone(), palette: palette }
+}
+
+/// Placeholder theme (empty identity and black palette) used as a default value.
+pub fn ThemeDefinition.default() -> ThemeDefinition {
+    let black = rgb(0, 0, 0)
+    ThemeDefinition { id: "", name: "", author: "", palette: [black, black, black, black, black, black, black, black, black, black, black, black, black, black, black, black] }
+}
+
+/// Resolved widget palette derived from a theme (and Omarchy overrides when active).
+/// Field names and meaning match the Rust reference `ThemeColors` one-to-one.
+@derive(Copy, Eq)
+pub struct ThemeColors {
+    pub is_dark: bool = true,
+    pub editor_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub sidebar_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub tab_bar_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub active_tab_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub hover_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub selection_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub border: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub border_strong: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub text_muted: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub text_primary: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub text_strong: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub text_high: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub danger: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub list_marker: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub heading: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub code_fg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub code_bg: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub quote_rule: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub accent: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub italic_accent: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub archived_badge: Rgb = Rgb { r: 0, g: 0, b: 0 },
+    pub strike: Rgb = Rgb { r: 0, g: 0, b: 0 },
+}
+
+/// Default (black) colour set.
+pub fn ThemeColors.default() -> ThemeColors {
+    ThemeColors {}
+}
+
+/// Geometry and colour overrides derived from Omarchy's shell and Hyprland config.
+/// `active_border`, `border_override`, ... are optional: `None` means "keep the
+/// palette-derived value". `control_border_width` matches the reference
+/// `OmarchyStyle.border_width`.
+@derive(Copy)
+pub struct OmarchyStyle {
+    /// Hyprland `decoration.rounding` in logical pixels (default 0).
+    pub rounding: f64 = 0.0,
+    /// Hyprland `general.border_size` in logical pixels (default 2).
+    pub window_border_width: f64 = 2.0,
+    /// Omarchy shell `[controls] normal-border-width` (default 1).
+    pub control_border_width: f64 = 1.0,
+    /// Omarchy shell `[popups] border-width` (default 2).
+    pub popup_border_width: f64 = 2.0,
+    /// First colour of the active border (falls back to `accent`).
+    pub active_border: Option<Rgb> = .None,
+    /// Override for `ThemeColors.border` (mixed background/foreground at 18%).
+    pub border_override: Option<Rgb> = .None,
+    /// Override for `ThemeColors.border_strong` (shell normal border over background).
+    pub border_strong_override: Option<Rgb> = .None,
+    /// Override for `ThemeColors.hover_bg` (hover fill alpha over background).
+    pub hover_bg_override: Option<Rgb> = .None,
+    /// Override for `ThemeColors.active_tab_bg` (when contrast allows).
+    pub active_tab_bg_override: Option<Rgb> = .None,
+    /// Override for `ThemeColors.strike` (the reference uses `border_strong`).
+    pub strike_override: Option<Rgb> = .None,
+}
+
+/// Default Omarchy style: square corners, 2px window border, 1px controls, no overrides.
+pub fn OmarchyStyle.default() -> OmarchyStyle {
+    OmarchyStyle {}
+}
+
+/// Alias of `control_border_width` matching the Rust reference name.
+pub fn OmarchyStyle.border_width(s: OmarchyStyle) -> f64 {
+    s.control_border_width
+}
+
+/// Which Omarchy theme layout was detected.
+@derive(Copy, Eq)
+pub enum OmarchyLayout {
+    Quattro,
+    Classic,
+}
+
+/// Stable lowercase label (`quattro` / `classic`).
+pub fn OmarchyLayout.label(l: OmarchyLayout) -> str {
+    match l {
+        .Quattro => "quattro",
+        .Classic => "classic",
+    }
+}
+
+/// Filesystem roots used by the Omarchy adapter (injectable for isolated tests).
+pub struct OmarchyPaths {
+    pub config_home: str,
+    pub state_home: str,
+    pub install_root: str,
+}
+
+/// Build the three Omarchy roots.
+pub fn OmarchyPaths.new(config_home: str, state_home: str, install_root: str) -> OmarchyPaths {
+    OmarchyPaths { config_home: config_home.clone(), state_home: state_home.clone(), install_root: install_root.clone() }
+}
+
+/// Modern staged theme directory: `$state_home/omarchy/current/theme`.
+pub fn OmarchyPaths.current_theme_dir(p: OmarchyPaths) -> str {
+    std.path.join(p.state_home, "omarchy/current/theme")
+}
+
+/// Classic staged theme directory: `$config_home/omarchy/current/theme`.
+pub fn OmarchyPaths.classic_theme_dir(p: OmarchyPaths) -> str {
+    std.path.join(p.config_home, "omarchy/current/theme")
+}
+
+/// Parsed snapshot of the active Omarchy theme: detected name, layout, Base16
+/// definition and shell/Hyprland style overrides.
+pub struct OmarchySnapshot {
+    /// Detected theme slug (`omarchy` when no `theme.name` was staged).
+    pub name: str,
+    pub layout: OmarchyLayout,
+    pub definition: ThemeDefinition,
+    pub style: OmarchyStyle,
+}
+
+/// Build an Omarchy snapshot.
+pub fn OmarchySnapshot.new(name: str, layout: OmarchyLayout, definition: ThemeDefinition, style: OmarchyStyle) -> OmarchySnapshot {
+    OmarchySnapshot { name: name.clone(), layout: layout, definition: definition.clone(), style: style }
+}
+
+/// The theme id this snapshot publishes (always `omarchy`).
+pub fn OmarchySnapshot.theme_id(s: OmarchySnapshot) -> str {
+    s.definition.id.clone()
+}
+
+/// Pure Blood geometry/token replacement for `rune_kit::Kit`. Radii are logical
+/// pixels; `checkbox_size` is `TASK_CHECKBOX_SIZE`.
+@derive(Copy)
+pub struct KitMetrics {
+    pub xs: f64 = 2.0,
+    pub sm: f64 = 4.0,
+    pub md: f64 = 6.0,
+    pub lg: f64 = 8.0,
+    pub xl: f64 = 10.0,
+    pub checkbox_size: f64 = 20.0,
+    pub checkbox_border_width: f64 = 1.0,
+    pub control_border_width: f64 = 1.0,
+    pub popup_border_width: f64 = 2.0,
+    pub divider_width: f64 = 1.0,
+}
+
+/// Neutral kit radii (rune-kit `Radius { 2, 4, 6, 8, 10 }`) and 1px controls.
+pub fn KitMetrics.default() -> KitMetrics {
+    KitMetrics {}
+}
+
+/// Square corners (Omarchy `rounding <= 0`), other tokens at their defaults.
+pub fn KitMetrics.square() -> KitMetrics {
+    KitMetrics { xs: 0.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 }
+}
+
+/// Scale every radius by `scale` (matching `radius * (rounding / 6).clamp(0, 2)`).
+pub fn KitMetrics.scaled(m: KitMetrics, scale: f64) -> KitMetrics {
+    let s = if scale >= 0.0 {
+        if scale > 2.0 { 2.0 } else { scale }
+    } else {
+        0.0
+    }
+    KitMetrics {
+        xs: m.xs * s,
+        sm: m.sm * s,
+        md: m.md * s,
+        lg: m.lg * s,
+        xl: m.xl * s,
+        checkbox_size: m.checkbox_size,
+        checkbox_border_width: m.checkbox_border_width,
+        control_border_width: m.control_border_width,
+        popup_border_width: m.popup_border_width,
+        divider_width: m.divider_width,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Markdown decoration data
+// ---------------------------------------------------------------------------
+
+/// Half-open byte range `[start, end)` over the document text.
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Build a byte range.
+pub fn ByteRange.new(start: u64, end: u64) -> ByteRange {
+    ByteRange { start: start, end: end }
+}
+
+/// Number of bytes covered (`0` for an inverted range).
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0 }
+}
+
+/// Whether the range covers no bytes.
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.end <= r.start
+}
+
+/// Whether `byte` falls inside `[start, end)`.
+pub fn ByteRange.contains(r: ByteRange, byte: u64) -> bool {
+    byte >= r.start && byte < r.end
+}
+
+/// Whether two ranges share at least one byte.
+pub fn ByteRange.overlaps(r: ByteRange, other: ByteRange) -> bool {
+    r.start < other.end && other.start < r.end
+}
+
+/// A styled text span. `font_size == 0.0` means "inherit the editor body size".
+@derive(Copy)
+pub struct StyleSpan {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub color: Option<Rgba> = .None,
+    pub bg: Option<Rgba> = .None,
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub mono: bool = false,
+    pub font_size: f64 = 0.0,
+    pub bg_radius: f64 = 0.0,
+}
+
+/// A plain span with no colour, weight or decoration.
+pub fn StyleSpan.new(start: u64, end: u64) -> StyleSpan {
+    StyleSpan {
+        start: start,
+        end: end,
+        color: .None,
+        bg: .None,
+        bold: false,
+        italic: false,
+        underline: false,
+        mono: false,
+        font_size: 0.0,
+        bg_radius: 0.0,
+    }
+}
+
+/// Text drawn in place of `[start, end)` (e.g. a concealed list marker or task box).
+pub struct Replacement {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub text: str = "",
+    pub color: Option<Rgba> = .None,
+}
+
+/// Build a replacement.
+pub fn Replacement.new(start: u64, end: u64, text: str, color: Option<Rgba>) -> Replacement {
+    Replacement { start: start, end: end, text: text.clone(), color: color }
+}
+
+/// A full-width line background fill.
+@derive(Copy, Eq)
+pub struct LineFill {
+    pub line: u64,
+    pub color: Rgba,
+}
+
+/// Build a line fill.
+pub fn LineFill.new(line: u64, color: Rgba) -> LineFill {
+    LineFill { line: line, color: color }
+}
+
+/// A clickable link over `[start, end)` opening `url`.
+pub struct LinkSpan {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub url: str = "",
+}
+
+/// Build a link span.
+pub fn LinkSpan.new(start: u64, end: u64, url: str) -> LinkSpan {
+    LinkSpan { start: start, end: end, url: url.clone() }
+}
+
+/// An image embed on the source line ending at `line_end`.
+pub struct ImageEmbed {
+    pub line_end: u64 = 0,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub alt: str = "",
+    pub src: str = "",
+}
+
+/// Build an image embed.
+pub fn ImageEmbed.new(line_end: u64, start: u64, end: u64, alt: str, src: str) -> ImageEmbed {
+    ImageEmbed { line_end: line_end, start: start, end: end, alt: alt.clone(), src: src.clone() }
+}
+
+/// Everything Preview mode draws over the model text in one pass.
+pub struct LiveDecorations {
+    pub spans: Vec<StyleSpan>,
+    pub strikes: Vec<ByteRange>,
+    pub conceal: Vec<ByteRange>,
+    pub replacements: Vec<Replacement>,
+    pub line_fills: Vec<LineFill>,
+    pub links: Vec<LinkSpan>,
+    pub images: Vec<ImageEmbed>,
+}
+
+/// An empty decoration set.
+pub fn LiveDecorations.empty() -> LiveDecorations {
+    LiveDecorations {
+        spans: [],
+        strikes: [],
+        conceal: [],
+        replacements: [],
+        line_fills: [],
+        links: [],
+        images: [],
+    }
+}
+
+/// Alias of `empty` for constructor-style call sites.
+pub fn LiveDecorations.new() -> LiveDecorations {
+    LiveDecorations.empty()
+}
+
+/// Whether any decoration is present.
+pub fn LiveDecorations.is_empty(d: LiveDecorations) -> bool {
+    d.spans.is_empty() && d.strikes.is_empty() && d.conceal.is_empty()
+        && d.replacements.is_empty() && d.line_fills.is_empty()
+        && d.links.is_empty() && d.images.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Modes, filters, configuration
+// ---------------------------------------------------------------------------
+
+/// How the active note is drawn.
+@derive(Copy, Eq)
+pub enum ViewMode {
+    Raw,
+    Preview,
+    Read,
+}
+
+/// All three modes in cycle order (`Raw`, `Preview`, `Read`).
+pub fn ViewMode.all() -> [ViewMode; 3] {
+    [.Raw, .Preview, .Read]
+}
+
+/// The mode after this one in the cycle order.
+pub fn ViewMode.next(v: ViewMode) -> ViewMode {
+    match v {
+        .Raw => .Preview,
+        .Preview => .Read,
+        .Read => .Raw,
+    }
+}
+
+/// The previous mode in the cycle order.
+pub fn ViewMode.prev(v: ViewMode) -> ViewMode {
+    v.next().next()
+}
+
+/// Human label: `Raw`, `Preview`, `Read`.
+pub fn ViewMode.label(v: ViewMode) -> str {
+    match v {
+        .Raw => "Raw",
+        .Preview => "Preview",
+        .Read => "Read",
+    }
+}
+
+/// Configuration spelling: `raw`, `preview`, `read`.
+pub fn ViewMode.to_config_str(v: ViewMode) -> str {
+    match v {
+        .Raw => "raw",
+        .Preview => "preview",
+        .Read => "read",
+    }
+}
+
+/// Parse a configuration mode (case-insensitive, surrounding whitespace ignored).
+pub fn ViewMode.from_str(s: str) -> Option<ViewMode> {
+    let lower = std.text.ascii_lower_str(s.trim())
+    if lower == "raw" {
+        .Some(.Raw)
+    } else if lower == "preview" {
+        .Some(.Preview)
+    } else if lower == "read" {
+        .Some(.Read)
+    } else {
+        .None
+    }
+}
+
+/// Default mode is `Preview`.
+pub fn ViewMode.default() -> ViewMode {
+    .Preview
+}
+
+/// Which notes the sidebar lists.
+@derive(Copy, Eq)
+pub enum SidebarFilter {
+    Active,
+    Archived,
+}
+
+/// Default sidebar filter is `Active`.
+pub fn SidebarFilter.default() -> SidebarFilter {
+    .Active
+}
+
+/// Human label: `Active` / `Archived`.
+pub fn SidebarFilter.label(f: SidebarFilter) -> str {
+    match f {
+        .Active => "Active",
+        .Archived => "Archived",
+    }
+}
+
+/// Persisted application configuration (XDG `config.toml`).
+/// `archived_files` is kept sorted and deduplicated (absolute path keys).
+pub struct AppConfig {
+    pub base_dir: str = "~/Documents/Marklight",
+    pub theme: str = "catppuccin-mocha",
+    /// `None` is a legacy config: follow Omarchy only when the theme is the default.
+    pub follow_omarchy: Option<bool> = .Some(true),
+    pub sidebar_collapsed: bool = false,
+    pub default_mode: ViewMode = .Preview,
+    pub open_tabs: Vec<str> = [],
+    pub active_tab: Option<str> = .None,
+    pub archived_files: Vec<str> = [],
+}
+
+/// Default configuration: `~/Documents/Marklight`, `catppuccin-mocha`, follow Omarchy.
+pub fn default_config() -> AppConfig {
+    AppConfig {}
+}
+
+/// Alias of `default_config` for `AppConfig.default()` call sites.
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {}
+}
+
+/// Whether the active desktop Omarchy theme should provide the palette.
+/// A legacy (`None`) setting follows Omarchy only for the default theme.
+pub fn AppConfig.follows_omarchy(c: AppConfig) -> bool {
+    c.follow_omarchy ?? (c.theme == DEFAULT_THEME_ID)
+}
+
+/// Whether `path` is in the archived set.
+pub fn AppConfig.is_archived(c: AppConfig, path: str) -> bool {
+    c.archived_files.contains(path)
+}
+
+/// Insert `path` into the archived set, keeping it sorted and unique.
+/// Returns `true` when the path was newly added.
+pub fn AppConfig.add_archived(mut c: AppConfig, path: str) -> bool {
+    if c.archived_files.contains(path) {
+        return false
+    }
+    c.archived_files.push(path.clone())
+    c.archived_files.sort()
+    true
+}
+
+/// Remove `path` from the archived set. Returns `true` when it was present.
+pub fn AppConfig.remove_archived(mut c: AppConfig, path: str) -> bool {
+    if !c.archived_files.contains(path) {
+        return false
+    }
+    let kept = Vec.new<str>()
+    for existing in c.archived_files {
+        if existing != path {
+            kept.push(existing.clone())
+        }
+    }
+    c.archived_files = kept
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Notes and disk fingerprints
+// ---------------------------------------------------------------------------
+
+/// Filesystem fingerprint: modification time plus byte length.
+@derive(Copy, Eq)
+pub struct DiskStamp {
+    pub modified_secs: i64,
+    pub modified_nanos: u32,
+    pub len: u64,
+}
+
+/// Build a disk stamp.
+pub fn DiskStamp.new(modified_secs: i64, modified_nanos: u32, len: u64) -> DiskStamp {
+    DiskStamp { modified_secs: modified_secs, modified_nanos: modified_nanos, len: len }
+}
+
+/// A note listed in the sidebar.
+pub struct NoteEntry {
+    pub id: str,
+    pub modified_secs: i64,
+    pub modified_nanos: u32,
+    pub archived: bool,
+}
+
+/// Build a note entry.
+pub fn NoteEntry.new(id: str, modified_secs: i64, modified_nanos: u32, archived: bool) -> NoteEntry {
+    NoteEntry { id: id.clone(), modified_secs: modified_secs, modified_nanos: modified_nanos, archived: archived }
+}
+
+/// Display title of the note (id without its trailing `.md`).
+pub fn NoteEntry.display_title(n: NoteEntry) -> str {
+    display_title(n.id)
+}
+
+/// Whether `text` contains no non-whitespace content.
+pub fn is_blank_content(text: str) -> bool {
+    text.trim().is_empty()
+}
+
+/// Strip a trailing `.md` (case-insensitive) when the name is longer than 3 bytes.
+pub fn display_title(id: str) -> str {
+    let n = id.len()
+    if n > 3 {
+        let tail = id[n - 3..n]
+        if std.text.ascii_lower_str(tail.clone()) == ".md" {
+            return id[0..n - 3].clone()
+        }
+    }
+    id.clone()
+}
+
+/// Alias of `display_title` matching the Rust reference name.
+pub fn strip_md_extension(name: str) -> str {
+    display_title(name)
+}
+
+// ---------------------------------------------------------------------------
+// Text buffer (pure Blood `rune::TextEdit` replacement)
+// ---------------------------------------------------------------------------
+
+/// Editable text with selection (`cursor_start..cursor_end`, byte offsets on
+/// UTF-8 char boundaries) and snapshot undo/redo of the document text.
+/// Cursors are kept valid by every mutation; `active_lines` uses inclusive
+/// 0-based line numbers.
+pub struct TextBuffer {
+    pub text: str,
+    pub cursor_start: u64,
+    pub cursor_end: u64,
+    /// Document snapshots taken before each `replace_range`, oldest first.
+    pub undo_stack: Vec<str>,
+    /// Document snapshots taken before each `undo`, newest last.
+    pub redo_stack: Vec<str>,
+}
+
+/// Empty buffer with the caret at byte 0 and no history.
+pub fn TextBuffer.new(text: str) -> TextBuffer {
+    TextBuffer { text: text.clone(), cursor_start: 0, cursor_end: 0, undo_stack: [], redo_stack: [] }
+}
+
+/// Replace the whole document (loading a note), clearing selection and history.
+pub fn TextBuffer.set_text(mut b: TextBuffer, text: str) {
+    b.text = text.clone()
+    b.cursor_start = 0
+    b.cursor_end = 0
+    b.undo_stack.clear()
+    b.redo_stack.clear()
+}
+
+/// Clamp `pos` to `text.len()` and snap it down to a UTF-8 char boundary.
+pub fn TextBuffer.clamp_pos(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let p = if pos > n { n } else { pos }
+    text.floor_char_boundary(p)
+}
+
+/// Replace `[start, end)` with `replacement`, recording one undo snapshot and
+/// clearing redo. Out-of-range or mid-code-point offsets are clamped. The caret
+/// collapses to the end of the inserted text.
+pub fn TextBuffer.replace_range(mut b: TextBuffer, start: u64, end: u64, replacement: str) {
+    let s = TextBuffer.clamp_pos(b.text, start)
+    let raw_end = if end < s { s } else { end }
+    let e = TextBuffer.clamp_pos(b.text, raw_end)
+    b.undo_stack.push(b.text.clone())
+    b.redo_stack.clear()
+    let out = b.text[0..s].clone()
+    out.push(replacement)
+    out.push(b.text[e..b.text.len()])
+    b.text = out
+    let caret = s + replacement.len()
+    b.cursor_start = caret
+    b.cursor_end = caret
+}
+
+/// Whether there is any undo or redo step.
+pub fn TextBuffer.has_history(b: TextBuffer) -> bool {
+    !b.undo_stack.is_empty() || !b.redo_stack.is_empty()
+}
+
+/// Normalized selection: `start <= end`.
+pub fn TextBuffer.selection_range(b: TextBuffer) -> ByteRange {
+    if b.cursor_start <= b.cursor_end {
+        ByteRange { start: b.cursor_start, end: b.cursor_end }
+    } else {
+        ByteRange { start: b.cursor_end, end: b.cursor_start }
+    }
+}
+
+/// Place the cursors (anchor, focus) at byte offsets, clamped to valid boundaries.
+/// The direction of the selection is preserved.
+pub fn TextBuffer.set_selection(mut b: TextBuffer, start: u64, end: u64) {
+    b.cursor_start = TextBuffer.clamp_pos(b.text, start)
+    b.cursor_end = TextBuffer.clamp_pos(b.text, end)
+}
+
+/// 0-based line number containing `byte` (a byte at a line's terminating `\n`
+/// belongs to that line; `byte == text.len()` belongs to the last line).
+pub fn TextBuffer.line_of_byte(b: TextBuffer, byte: u64) -> u64 {
+    let pos = TextBuffer.clamp_pos(b.text, byte)
+    let head = b.text[0..pos].clone()
+    let line: u64 = 0
+    for c in head.chars() {
+        if c == 10 {
+            line += 1
+        }
+    }
+    line
+}
+
+/// Inclusive 0-based line range covered by the selection (normalized).
+pub fn TextBuffer.active_lines(b: TextBuffer) -> ByteRange {
+    let a = TextBuffer.line_of_byte(b, b.cursor_start)
+    let c = TextBuffer.line_of_byte(b, b.cursor_end)
+    if a <= c {
+        ByteRange { start: a, end: c }
+    } else {
+        ByteRange { start: c, end: a }
+    }
+}
+
+/// Undo one `replace_range`; returns `false` when history is empty.
+/// Cursors collapse to the clamped previous anchor.
+pub fn TextBuffer.undo(mut b: TextBuffer) -> bool {
+    if b.undo_stack.is_empty() {
+        return false
+    }
+    let previous = match (try b.undo_stack.pop()) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    b.redo_stack.push(b.text.clone())
+    b.text = previous
+    let caret = TextBuffer.clamp_pos(b.text, b.cursor_start)
+    b.cursor_start = caret
+    b.cursor_end = caret
+    true
+}
+
+/// Redo one undone `replace_range`; returns `false` when redo is empty.
+pub fn TextBuffer.redo(mut b: TextBuffer) -> bool {
+    if b.redo_stack.is_empty() {
+        return false
+    }
+    let next = match (try b.redo_stack.pop()) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    b.undo_stack.push(b.text.clone())
+    b.text = next
+    let caret = TextBuffer.clamp_pos(b.text, b.cursor_start)
+    b.cursor_start = caret
+    b.cursor_end = caret
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+/// How a tab is backed by disk.
+@derive(Copy, Eq)
+pub enum TabBacking {
+    /// Saved note whose bytes are loaded into `buffer`.
+    Loaded { stamp: DiskStamp },
+    /// Saved note whose bytes remain on disk until the tab is selected.
+    Unloaded { stamp: DiskStamp },
+    /// Transient in-memory draft with no file on disk.
+    Draft,
+}
+
+/// Disk stamp backing the tab, if any.
+pub fn TabBacking.stamp(b: TabBacking) -> Option<DiskStamp> {
+    match b {
+        .Loaded { stamp } => .Some(stamp),
+        .Unloaded { stamp } => .Some(stamp),
+        .Draft => .None,
+    }
+}
+
+/// Whether the tab is a file-less draft.
+pub fn TabBacking.is_draft(b: TabBacking) -> bool {
+    match b {
+        .Draft => true,
+        _ => false,
+    }
+}
+
+/// Whether the tab's bytes are resident in memory.
+pub fn TabBacking.is_loaded(b: TabBacking) -> bool {
+    match b {
+        .Unloaded { .. } => false,
+        _ => true,
+    }
+}
+
+/// One open note tab. Invariants: an archived tab is always `Read`; blank
+/// buffers and drafts never persist in the session; an unloaded tab has an
+/// empty buffer; a dirty tab has `revision != saved_revision`.
+pub struct TabState {
+    pub id: str,
+    pub mode: ViewMode,
+    pub archived: bool,
+    pub backing: TabBacking,
+    pub buffer: TextBuffer,
+    pub revision: u64,
+    pub saved_revision: u64,
+    pub dirty_since: Option<f64>,
+}
+
+/// Loaded tab for saved note `id`, holding `content`.
+pub fn TabState.new(id: str, content: str, mode: ViewMode, disk: DiskStamp, archived: bool) -> TabState {
+    TabState {
+        id: id.clone(),
+        mode: if archived { .Read } else { mode },
+        archived: archived,
+        backing: .Loaded { stamp: disk },
+        buffer: TextBuffer.new(content),
+        revision: 0,
+        saved_revision: 0,
+        dirty_since: .None,
+    }
+}
+
+/// Unloaded tab for saved note `id`; bytes are read when it becomes active.
+pub fn TabState.unloaded(id: str, mode: ViewMode, disk: DiskStamp, archived: bool) -> TabState {
+    TabState {
+        id: id.clone(),
+        mode: if archived { .Read } else { mode },
+        archived: archived,
+        backing: .Unloaded { stamp: disk },
+        buffer: TextBuffer.new(""),
+        revision: 0,
+        saved_revision: 0,
+        dirty_since: .None,
+    }
+}
+
+/// Blank draft that exists only in memory until its first non-blank save.
+pub fn TabState.draft(id: str, mode: ViewMode) -> TabState {
+    TabState {
+        id: id.clone(),
+        mode: mode,
+        archived: false,
+        backing: .Draft,
+        buffer: TextBuffer.new(""),
+        revision: 0,
+        saved_revision: 0,
+        dirty_since: .None,
+    }
+}
+
+/// Whether the tab's buffer is resident (loaded or draft).
+pub fn TabState.is_loaded(t: TabState) -> bool {
+    t.backing.is_loaded()
+}
+
+/// Whether the tab is a file-less draft.
+pub fn TabState.is_draft(t: TabState) -> bool {
+    t.backing.is_draft()
+}
+
+/// Filesystem fingerprint of the backing note, or `None` for drafts.
+pub fn TabState.disk_stamp(t: TabState) -> Option<DiskStamp> {
+    t.backing.stamp()
+}
+
+/// A loaded buffer whose text has no non-whitespace content.
+pub fn TabState.is_blank(t: TabState) -> bool {
+    t.is_loaded() && is_blank_content(t.buffer.text)
+}
+
+/// Blank buffers and file-less drafts are absent from the persisted session.
+pub fn TabState.persists_in_session(t: TabState) -> bool {
+    t.disk_stamp().is_some() && !t.is_blank()
+}
+
+/// Whether edits since the last save are pending.
+pub fn TabState.is_dirty(t: TabState) -> bool {
+    t.revision != t.saved_revision
+}
+
+/// Display title (id without `.md`).
+pub fn TabState.display_title(t: TabState) -> str {
+    display_title(t.id)
+}
+
+/// Inclusive active line range of the tab's selection.
+pub fn TabState.active_lines(t: TabState) -> ByteRange {
+    t.buffer.active_lines()
+}
+
+/// Record an edit at `now`: bumps revision and starts the autosave debounce.
+/// Returns `false` (and changes nothing) for archived tabs.
+pub fn TabState.mark_edited(mut t: TabState, now: f64) -> bool {
+    if t.archived {
+        return false
+    }
+    t.revision += 1
+    t.dirty_since = .Some(now)
+    true
+}
+
+/// Record a successful save with the new on-disk stamp: the tab is clean and
+/// its backing becomes `Loaded` with `stamp`.
+pub fn TabState.mark_saved(mut t: TabState, stamp: DiskStamp) {
+    t.backing = .Loaded { stamp: stamp }
+    t.saved_revision = t.revision
+    t.dirty_since = .None
+}
+
+/// Release the buffer, keeping the note's identity, mode, revision and disk
+/// fingerprint. Non-blank loaded tabs become `Unloaded`; drafts and unloaded
+/// tabs are untouched.
+pub fn TabState.unload(mut t: TabState) {
+    if t.is_blank() {
+        return
+    }
+    match t.backing {
+        .Loaded { stamp } => {
+            t.buffer = TextBuffer.new("")
+            t.backing = .Unloaded { stamp: stamp }
+        }
+        _ => {}
+    }
+}
+
+/// Populate an unloaded (or reloaded) tab with `content` and the fresh `stamp`.
+pub fn TabState.load_content(mut t: TabState, content: str, stamp: DiskStamp) {
+    t.buffer = TextBuffer.new(content)
+    t.backing = .Loaded { stamp: stamp }
+}
+
+// ---------------------------------------------------------------------------
+// Overlays and status messages
+// ---------------------------------------------------------------------------
+
+/// Which modal overlay is open. Modal inputs and errors live on `AppState`.
+@derive(Copy, Eq)
+pub enum Overlay {
+    None,
+    Settings,
+    Rename,
+}
+
+/// Default overlay is `None`.
+pub fn Overlay.default() -> Overlay {
+    .None
+}
+
+/// Whether an overlay is open.
+pub fn Overlay.is_open(o: Overlay) -> bool {
+    match o {
+        .None => false,
+        _ => true,
+    }
+}
+
+/// Severity of the status toast.
+@derive(Copy, Eq)
+pub enum StatusKind {
+    Info,
+    Error,
+    ThemeError,
+}
+
+/// Human label (`Info`, `Error`, `Theme error`).
+pub fn StatusKind.label(k: StatusKind) -> str {
+    match k {
+        .Info => "Info",
+        .Error => "Error",
+        .ThemeError => "Theme error",
+    }
+}
+
+/// A status toast; `expires_at` is an absolute `clock_secs` deadline, `None`
+/// means it stays until dismissed.
+pub struct StatusMessage {
+    pub kind: StatusKind,
+    pub text: str,
+    pub expires_at: Option<f64>,
+}
+
+/// Build a status message.
+pub fn StatusMessage.new(kind: StatusKind, text: str, expires_at: Option<f64>) -> StatusMessage {
+    StatusMessage { kind: kind, text: text.clone(), expires_at: expires_at }
+}
+
+/// A transient info toast (the Rust reference shows info for 3 seconds).
+pub fn StatusMessage.info(text: str, expires_at: f64) -> StatusMessage {
+    StatusMessage { kind: .Info, text: text.clone(), expires_at: .Some(expires_at) }
+}
+
+/// A sticky error toast.
+pub fn StatusMessage.error(text: str) -> StatusMessage {
+    StatusMessage { kind: .Error, text: text.clone(), expires_at: .None }
+}
+
+/// A sticky theme error toast (cleared when a theme loads cleanly).
+pub fn StatusMessage.theme_error(text: str) -> StatusMessage {
+    StatusMessage { kind: .ThemeError, text: text.clone(), expires_at: .None }
+}
+
+/// Whether `now` has reached the expiry deadline (`false` when sticky).
+pub fn StatusMessage.is_expired(m: StatusMessage, now: f64) -> bool {
+    match m.expires_at {
+        .Some(at) => now >= at,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// Every user or UI command the application executes.
+pub enum Command {
+    ToggleSidebar,
+    SetSidebarFilter(SidebarFilter),
+    OpenNote(str),
+    NewNote,
+    SelectTab(str),
+    SelectTabIndex(u64),
+    NextTab,
+    PrevTab,
+    CloseTab(str),
+    CloseActiveTab,
+    SetMode(ViewMode),
+    CycleMode,
+    ArchiveNote(str),
+    RestoreNote(str),
+    ToggleArchiveActive,
+    StartRename(str),
+    StartRenameActive,
+    CommitRename,
+    CancelOverlay,
+    SaveActiveNow,
+    MarkActiveEdited,
+    ToggleTaskCheckbox { marker_offset: u64, checked: bool },
+    OpenLink(str),
+    PasteImage { png: Vec<u8> },
+    PasteFiles(Vec<str>),
+    OpenSettings,
+    ToggleSettings,
+    SelectTheme(str),
+    SetDefaultMode(ViewMode),
+    ApplyBaseDir(str),
+    ApplyBaseDirFromInput,
+    PickBaseDirNative,
+    ReloadNotes,
+    ReloadThemes,
+    DismissStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Shared application state
+// ---------------------------------------------------------------------------
+
+/// Mutable application state shared by the app state machine and the UI.
+/// Every field has a default so partial literals (`AppState { config: ..., .. }`
+/// or explicit construction) stay ergonomic.
+pub struct AppState {
+    pub config: AppConfig = AppConfig.default(),
+    pub config_path: str = "",
+    pub themes_dir: str = "",
+    pub base_dir_resolved: str = "",
+    pub notes: Vec<NoteEntry> = [],
+    pub tabs: Vec<TabState> = [],
+    pub active_tab: Option<str> = .None,
+    pub sidebar_filter: SidebarFilter = .Active,
+    pub themes: Vec<ThemeDefinition> = [],
+    /// The resolved active theme definition.
+    pub theme: ThemeDefinition = ThemeDefinition.default(),
+    pub theme_colors: ThemeColors = ThemeColors.default(),
+    pub kit_metrics: KitMetrics = KitMetrics.default(),
+    pub omarchy_snapshot: Option<OmarchySnapshot> = .None,
+    /// The active Omarchy style when the active theme is the Omarchy adapter.
+    pub omarchy_style: Option<OmarchyStyle> = .None,
+    /// Injectable Omarchy roots for isolated tests; `None` uses the environment.
+    pub omarchy_paths_override: Option<OmarchyPaths> = .None,
+    pub overlay: Overlay = .None,
+    /// Note id being renamed while `overlay == .Rename`.
+    pub rename_target: Option<str> = .None,
+    pub rename_input: TextBuffer = TextBuffer.new(""),
+    pub base_dir_input: TextBuffer = TextBuffer.new(""),
+    pub overlay_error: Option<str> = .None,
+    pub status: Option<StatusMessage> = .None,
+    pub clock_secs: f64 = 0.0,
+    /// Image paths currently retained by the image cache.
+    pub retained_image_paths: Vec<str> = [],
+}
+
+/// Empty application state with every field at its default.
+pub fn AppState.new() -> AppState {
+    AppState {}
+}
+
+/// Index of the tab for `id`, if open.
+pub fn AppState.tab_index(s: AppState, id: str) -> Option<u64> {
+    let i: u64 = 0
+    for tab in s.tabs {
+        if tab.id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Index of the active tab, if one is active and present.
+pub fn AppState.active_tab_index(s: AppState) -> Option<u64> {
+    let id = s.active_tab ?? return .None
+    s.tab_index(id)
+}
+
+/// Whether `path` is in the retained image path list.
+pub fn AppState.retains_image(s: AppState, path: str) -> bool {
+    s.retained_image_paths.contains(path)
+}

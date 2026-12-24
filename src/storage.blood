@@ -1,0 +1,1138 @@
+/// Filesystem storage for Marklight: atomic writes, XDG TOML configuration,
+/// note management, and attachment handling. Mirrors the Rust reference
+/// `src/storage/{mod,config,notes,attachments}.rs`.
+namespace marklight.storage
+
+// ---------------------------------------------------------------------------
+// Errors and helpers
+// ---------------------------------------------------------------------------
+
+/// Every way a storage operation can fail.
+pub enum StorageError {
+    Io { message: str },
+    ConfigParse { message: str },
+    InvalidName { message: str },
+    AlreadyExists { id: str },
+    ExternalConflict { id: str },
+    InvalidBaseDir { message: str },
+}
+
+/// Human-readable message matching the Rust `Display` implementation.
+pub fn StorageError.message(e: StorageError) -> str {
+    match e {
+        .Io { message } => message.clone(),
+        .ConfigParse { message } => "Invalid configuration: ${message}",
+        .InvalidName { message } => "Invalid note name: \"${message}\"",
+        .AlreadyExists { id } => "A note named ${id} already exists",
+        .ExternalConflict { id } => "${id} changed on disk",
+        .InvalidBaseDir { message } => "Invalid notes folder: ${message}",
+    }
+}
+
+/// Build an `Io` storage error from a primitive I/O failure.
+priv fn io_error(kind: std.sys.IoKind, path: str) -> StorageError {
+    let text: str = if path.len > 0 {
+        "${path}: ${kind.message()}"
+    } else {
+        kind.message()
+    }
+    StorageError.Io { message: text }
+}
+
+/// Build an `Io` storage error from a `std.sys.IoError` value.
+priv fn io_storage(kind: std.sys.IoKind, path: str) -> StorageError {
+    io_error(kind, path)
+}
+
+/// The disk stamp of metadata returned by `std.sys.Fs`.
+priv fn stamp_of(st: std.sys.Stat) -> marklight.domain.DiskStamp {
+    let ns: i64 = st.modified.ns
+    let secs: i64 = std.i64.div_floor(ns, 1_000_000_000i64)
+    let nanos: u32 = std.i64.rem_floor(ns, 1_000_000_000i64).to_u32()
+    marklight.domain.DiskStamp { modified_secs: secs, modified_nanos: nanos, len: st.len }
+}
+
+/// Atomically replace `path` with `bytes` through a unique sibling
+/// `.marklight.<n>.tmp`, syncing before the rename and removing the temp file
+/// on every failure. Existing file permissions are preserved when available.
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    let parent: str = match (try std.path.parent(path)) {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    let existing_mode: Option<u32> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if st.kind is std.sys.FileKind.File { .Some(st.mode.to_u32()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let attempt: u64 = 0
+    while attempt < 4096u64 {
+        let temp: str = std.path.join(parent, ".marklight.${attempt}.tmp")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(temp, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move opened {
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    attempt += 1
+                    continue
+                }
+                fail io_error(e.kind, e.path)
+            },
+            .Ok(fd) => {
+                if existing_mode is .Some(m) {
+                    let _mode: i32 = try {
+                        std.sys.set_file_mode(fd, m)?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                    let _ = _mode
+                }
+                let wrote: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                let _synced: Option<std.sys.IoError> = try {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                let closed: Option<std.sys.IoError> = try {
+                    std.sys.Fs.close(fd)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                if wrote is .Some(e) {
+                    let _ = try std.sys.Fs.remove(temp)
+                    fail io_error(e.kind, e.path)
+                }
+                if closed is .Some(e) {
+                    let _ = try std.sys.Fs.remove(temp)
+                    fail io_error(e.kind, e.path)
+                }
+                let renamed: Option<std.sys.IoError> = try {
+                    std.sys.Fs.rename(temp, path)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                if renamed is .Some(e) {
+                    let _ = try std.sys.Fs.remove(temp)
+                    fail io_error(e.kind, e.path)
+                }
+                return
+            },
+        }
+    }
+    fail StorageError.Io { message: "could not create temporary file for ${path}" }
+}
+
+/// Atomically write UTF-8 `text` to `path`.
+pub fn atomic_write_text(path: str, text: str) needs { std.sys.Fs } fails { StorageError } {
+    atomic_write(path, std.bytes.of_str(text))?
+}
+
+// ---------------------------------------------------------------------------
+// Config and paths (from config.rs)
+// ---------------------------------------------------------------------------
+
+/// First non-empty of `HOME`, then `USERPROFILE`.
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(v) => .Some(v),
+        .None => std.sys.Env.var_non_empty("USERPROFILE"),
+    }
+}
+
+/// Pure lookup helper mirroring the Rust `home_dir_from` test seam.
+pub fn home_dir_from(home: Option<str>, profile: Option<str>) -> Option<str> {
+    match home {
+        .Some(h) => if h.len > 0 { .Some(h.clone()) } else { match profile { .Some(p) => if p.len > 0 { .Some(p.clone()) } else { .None }, .None => .None } },
+        .None => match profile {
+            .Some(p) => if p.len > 0 { .Some(p.clone()) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+/// XDG config directory for Marklight (`$XDG_CONFIG_HOME/marklight` when
+/// absolute, else `~/.config/marklight`).
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let base: str = match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(v) => if std.path.is_abs_in(std.path.host_flavor(), v) {
+            v.clone()
+        } else {
+            expand_tilde("~/.config")
+        },
+        .None => expand_tilde("~/.config"),
+    }
+    std.path.join(base, "marklight")
+}
+
+/// Default configuration path: `<config_dir>/config.toml`.
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "config.toml")
+}
+
+/// Default themes directory: `<config_dir>/themes`.
+pub fn default_themes_dir() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "themes")
+}
+
+/// Expand a leading `~` or `~/` path component using the active environment.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    expand_tilde_in(path, home_dir())
+}
+
+/// Expand a leading `~` or `~/` path component using an explicit home directory.
+pub fn expand_tilde_in(path: str, home: Option<str>) -> str {
+    let is_tilde: bool = path == "~" || path.starts_with("~/") || path.starts_with("~\\")
+    if !is_tilde {
+        return path.clone()
+    }
+    match home {
+        .None => path.clone(),
+        .Some(h) => {
+            if path == "~" {
+                h.clone()
+            } else {
+                std.path.join(h, path[2..path.len()].clone())
+            }
+        },
+    }
+}
+
+priv fn toml_string(doc: toml.Value, key: str, fallback: str) -> str fails { StorageError } {
+    match doc.get(key) {
+        .None => fallback,
+        .Some(v) => match v {
+            .Str(s) => s.clone(),
+            _ => fail StorageError.ConfigParse { message: "${key} must be a string" },
+        },
+    }
+}
+
+priv fn toml_opt_string(doc: toml.Value, key: str) -> Option<str> fails { StorageError } {
+    match doc.get(key) {
+        .None => .None,
+        .Some(v) => match v {
+            .Str(s) => .Some(s.clone()),
+            _ => fail StorageError.ConfigParse { message: "${key} must be a string" },
+        },
+    }
+}
+
+priv fn toml_bool(doc: toml.Value, key: str, fallback: bool) -> bool fails { StorageError } {
+    match doc.get(key) {
+        .None => fallback,
+        .Some(v) => match v {
+            .Bool(b) => b,
+            _ => fail StorageError.ConfigParse { message: "${key} must be a boolean" },
+        },
+    }
+}
+
+priv fn toml_opt_bool(doc: toml.Value, key: str) -> Option<bool> fails { StorageError } {
+    match doc.get(key) {
+        .None => .None,
+        .Some(v) => match v {
+            .Bool(b) => .Some(b),
+            _ => fail StorageError.ConfigParse { message: "${key} must be a boolean" },
+        },
+    }
+}
+
+priv fn toml_str_array(doc: toml.Value, key: str) -> Vec<str> fails { StorageError } {
+    let items: Option<Vec<toml.Value>> = match doc.get(key) {
+        .None => .None,
+        .Some(v) => match v {
+            .Array(list) => .Some(list.clone()),
+            _ => fail StorageError.ConfigParse { message: "${key} must be an array of strings" },
+        },
+    }
+    let out: Vec<str> = Vec.new<str>()
+    if items is .Some(list) {
+        for item in list {
+            match item {
+                .Str(s) => out.push(s.clone()),
+                _ => fail StorageError.ConfigParse { message: "${key} must be an array of strings" },
+            }
+        }
+    }
+    out
+}
+
+/// Parse a TOML configuration document. Missing keys fall back to their
+/// defaults; a missing `follow_omarchy` stays `.None` (legacy config).
+pub fn parse_config_toml(text: str) -> marklight.domain.AppConfig fails { StorageError } {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        e => fail StorageError.ConfigParse { message: e.msg.clone() },
+    }
+    let base_dir: str = toml_string(doc, "base_dir", marklight.domain.DEFAULT_BASE_DIR)?
+    let theme: str = toml_string(doc, "theme", marklight.domain.DEFAULT_THEME_ID)?
+    let follow_omarchy: Option<bool> = toml_opt_bool(doc, "follow_omarchy")?
+    let sidebar_collapsed: bool = toml_bool(doc, "sidebar_collapsed", false)?
+    let mode_raw: Option<str> = toml_opt_string(doc, "default_mode")?
+    let default_mode: marklight.domain.ViewMode = match mode_raw {
+        .None => marklight.domain.ViewMode.default(),
+        .Some(raw) => match marklight.domain.ViewMode.from_str(raw) {
+            .Some(m) => m,
+            .None => fail StorageError.ConfigParse { message: "invalid default_mode" },
+        },
+    }
+    let open_tabs: Vec<str> = toml_str_array(doc, "open_tabs")?
+    let active_tab: Option<str> = toml_opt_string(doc, "active_tab")?
+    let archived_files: Vec<str> = toml_str_array(doc, "archived_files")?
+    marklight.domain.AppConfig {
+        base_dir: base_dir,
+        theme: theme,
+        follow_omarchy: follow_omarchy,
+        sidebar_collapsed: sidebar_collapsed,
+        default_mode: default_mode,
+        open_tabs: open_tabs,
+        active_tab: active_tab,
+        archived_files: archived_files,
+    }
+}
+
+priv fn push_toml_array(mut out: str, texts: Vec<str>) {
+    out.push("[")
+    let i: u64 = 0
+    while i < texts.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml.format_toml_string(texts[i]))
+        i += 1
+    }
+    out.push("]\n")
+}
+
+/// Serialize an `AppConfig` to clean TOML matching the Rust schema.
+pub fn serialize_config_toml(cfg: marklight.domain.AppConfig) -> str {
+    let out: str = ""
+    out.push("base_dir = ")
+    out.push(toml.format_toml_string(cfg.base_dir))
+    out.push("\n")
+    out.push("theme = ")
+    out.push(toml.format_toml_string(cfg.theme))
+    out.push("\n")
+    if cfg.follow_omarchy is .Some(flag) {
+        out.push("follow_omarchy = ")
+        out.push(if flag { "true" } else { "false" })
+        out.push("\n")
+    }
+    out.push("sidebar_collapsed = ")
+    out.push(if cfg.sidebar_collapsed { "true" } else { "false" })
+    out.push("\n")
+    out.push("default_mode = ")
+    out.push(toml.format_toml_string(cfg.default_mode.to_config_str()))
+    out.push("\n")
+    out.push("open_tabs = ")
+    push_toml_array(mut out, cfg.open_tabs)
+    if cfg.active_tab is .Some(tab) {
+        out.push("active_tab = ")
+        out.push(toml.format_toml_string(tab))
+        out.push("\n")
+    }
+    out.push("archived_files = ")
+    push_toml_array(mut out, cfg.archived_files)
+    out
+}
+
+/// Read and parse a configuration file; a missing file yields defaults.
+pub fn load_config(path: str) -> marklight.domain.AppConfig needs { std.sys.Fs } fails { StorageError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound {
+                return marklight.domain.default_config()
+            } else {
+                fail io_error(kind, p)
+            }
+        },
+        std.Malformed { .. } => fail StorageError.Io { message: "configuration is not valid UTF-8" },
+    }
+    parse_config_toml(text)?
+}
+
+/// Serialize and atomically write a configuration file, creating its parent.
+pub fn save_config(path: str, cfg: marklight.domain.AppConfig) needs { std.sys.Fs } fails { StorageError } {
+    let text: str = serialize_config_toml(cfg)
+    let parent: str = match (try std.path.parent(path)) {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    let made: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if made is .Some(e) {
+        fail io_error(e.kind, e.path)
+    }
+    atomic_write(path, std.bytes.of_str(text))?
+}
+
+/// Create `dir` if missing and verify it is a readable directory.
+pub fn ensure_base_dir(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if failed is .Some(e) {
+        if !(e.kind is std.sys.IoKind.Exists) {
+            fail io_error(e.kind, e.path)
+        }
+    }
+    validate_base_dir(dir)?
+}
+
+/// Verify `dir` exists and can be listed as a directory.
+pub fn validate_base_dir(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let failed: Option<std.sys.IoError> = try {
+        let _ = std.sys.Fs.list(dir)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if failed is .Some(e) {
+        fail StorageError.InvalidBaseDir { message: "${dir}: ${e.kind.message()}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notes (from notes.rs)
+// ---------------------------------------------------------------------------
+
+/// Clean normalized absolute path used as the archive key for `id`.
+pub fn normalize_note_path(base_dir: str, id: str) -> str {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let base: str = std.path.normalize_in(flavor, base_dir)
+    if id.len == 0 {
+        return base
+    }
+    std.path.normalize_in(flavor, std.path.join(base, id))
+}
+
+/// Whether `id` is a safe Markdown note id.
+pub fn is_markdown_id(id: str) -> bool {
+    let n: u64 = id.len
+    if n <= 3 {
+        return false
+    }
+    if id.byte(0) == '.' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = id.byte(i)
+        if b == '/' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    let b0: u8 = id.byte(n - 3)
+    let b1: u8 = std.text.ascii_lower(id.byte(n - 2))
+    let b2: u8 = std.text.ascii_lower(id.byte(n - 1))
+    b0 == '.' && b1 == 'm' && b2 == 'd'
+}
+
+/// Validate `id` and return `base_dir/id`.
+pub fn note_path(base_dir: str, id: str) -> str fails { StorageError } {
+    if !is_markdown_id(id) {
+        fail StorageError.InvalidName { message: id.clone() }
+    }
+    std.path.join(base_dir, id)
+}
+
+/// Fingerprint `id` without reading its contents.
+pub fn stat_note(base_dir: str, id: str) -> marklight.domain.DiskStamp needs { std.sys.Fs } fails { StorageError } {
+    let path: str = note_path(base_dir, id)?
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        fail StorageError.InvalidName { message: id.clone() }
+    }
+    stamp_of(meta)
+}
+
+/// Loaded note content plus its disk fingerprint.
+pub struct LoadedNote {
+    pub content: str,
+    pub stamp: marklight.domain.DiskStamp,
+}
+
+/// Read a note's content and fingerprint.
+pub fn load_note(base_dir: str, id: str) -> LoadedNote needs { std.sys.Fs } fails { StorageError } {
+    let path: str = note_path(base_dir, id)?
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        fail StorageError.InvalidName { message: id.clone() }
+    }
+    let stamp: marklight.domain.DiskStamp = stamp_of(meta)
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+        std.Malformed { .. } => fail StorageError.Io { message: "${path}: note is not valid UTF-8" },
+    }
+    LoadedNote { content: content, stamp: stamp }
+}
+
+priv fn compare_entries(a: marklight.domain.NoteEntry, b: marklight.domain.NoteEntry) -> std.Ordering {
+    if a.modified_secs != b.modified_secs {
+        return if a.modified_secs > b.modified_secs { .Less } else { .Greater }
+    }
+    if a.modified_nanos != b.modified_nanos {
+        return if a.modified_nanos > b.modified_nanos { .Less } else { .Greater }
+    }
+    let al: str = std.text.lower(a.id.clone())
+    let bl: str = std.text.lower(b.id.clone())
+    let folded: std.Ordering = std.text.cmp(al, bl)
+    if folded != .Equal {
+        return folded
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+/// List top-level Markdown notes in `base_dir`, skipping dotfiles, non-files
+/// and blank content, sorted newest first then case-insensitive id.
+pub fn scan_notes(base_dir: str, archived_files: Vec<str>) -> Vec<marklight.domain.NoteEntry> needs { std.sys.Fs } fails { StorageError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(base_dir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    let notes: Vec<marklight.domain.NoteEntry> = Vec.new<marklight.domain.NoteEntry>()
+    for entry in entries {
+        let id: str = entry.name.clone()
+        if id.len == 0 || id.byte(0) == '.' {
+            continue
+        }
+        if !is_markdown_id(id) {
+            continue
+        }
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let path: str = std.path.join(base_dir, id)
+        let blank: Option<bool> = try {
+            let content: str = std.sys.Fs.read_text(path)?
+            .Some(marklight.domain.is_blank_content(content))
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if blank is .Some(true) {
+            continue
+        }
+        let meta: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+        }
+        let st: marklight.domain.DiskStamp = stamp_of(meta)
+        let key: str = normalize_note_path(base_dir, id)
+        let archived: bool = archived_files.contains(key)
+        notes.push(marklight.domain.NoteEntry {
+            id: id,
+            modified_secs: st.modified_secs,
+            modified_nanos: st.modified_nanos,
+            archived: archived,
+        })
+    }
+    notes.sort_by(|a: marklight.domain.NoteEntry, b: marklight.domain.NoteEntry| -> std.Ordering {
+        compare_entries(a, b)
+    })
+    notes
+}
+
+/// Whether a scalar is a Unicode control character (Cc).
+priv fn is_control_scalar(c: u32) -> bool {
+    c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+/// Validate a user-supplied note name, trimming and appending `.md` if absent.
+pub fn validate_note_name(raw: str) -> str fails { StorageError } {
+    for c in raw.chars() {
+        if is_control_scalar(c) {
+            fail StorageError.InvalidName { message: raw.clone() }
+        }
+    }
+    let name: str = raw.trim()
+    if name.len == 0 || name.byte(0) == '.' || name.contains("/")
+        || name.contains("\\") || name.contains("..")
+    {
+        fail StorageError.InvalidName { message: raw.clone() }
+    }
+    if is_markdown_id(name) {
+        name.clone()
+    } else {
+        "${name}.md"
+    }
+}
+
+/// First `Untitled.md`, `Untitled 2.md`, ... not reserved and not on disk.
+pub fn next_untitled_id(base_dir: str, reserved: Vec<str>) -> str needs { std.sys.Fs } {
+    let n: u64 = 1
+    loop {
+        let id: str = if n == 1 {
+            "Untitled.md"
+        } else {
+            "Untitled ${n}.md"
+        }
+        if !reserved.contains(id) {
+            let path: str = std.path.join(base_dir, id)
+            let present: bool = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !present {
+                return id
+            }
+        }
+        n += 1
+    }
+}
+
+/// Create a new note without replacing an existing path.
+pub fn create_note_exclusive(base_dir: str, id: str, content: str) -> marklight.domain.DiskStamp needs { std.sys.Fs } fails { StorageError } {
+    let path: str = note_path(base_dir, id)?
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd: std.os.Fd = match move opened {
+        .Err(e) => if e.kind is std.sys.IoKind.Exists {
+            fail StorageError.AlreadyExists { id: id.clone() }
+        } else {
+            fail io_error(e.kind, e.path)
+        },
+        .Ok(f) => f,
+    }
+    let stamped: Result<marklight.domain.DiskStamp, std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+        let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        .Ok(stamp_of(st))
+    } catch {
+        e => .Err(e),
+    }
+    let close_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.close(fd)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    let result: Result<marklight.domain.DiskStamp, std.sys.IoError> = match move stamped {
+        .Ok(st) => match close_err {
+            .None => .Ok(st),
+            .Some(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+    match result {
+        .Ok(st) => st,
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(path)
+            fail io_error(e.kind, e.path)
+        },
+    }
+}
+
+/// Save a note atomically, refusing a stale expected fingerprint.
+pub fn save_note(base_dir: str, id: str, content: str, expected: Option<marklight.domain.DiskStamp>) -> marklight.domain.DiskStamp needs { std.sys.Fs } fails { StorageError } {
+    let path: str = note_path(base_dir, id)?
+    let current: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => if kind is std.sys.IoKind.NotFound {
+            Option.None
+        } else {
+            fail io_error(kind, p)
+        },
+    }
+    if current is .Some(meta) {
+        if !(meta.kind is std.sys.FileKind.File) {
+            fail StorageError.InvalidName { message: id.clone() }
+        }
+        if expected is .Some(exp) {
+            if stamp_of(meta) != exp {
+                fail StorageError.ExternalConflict { id: id.clone() }
+            }
+        }
+    }
+    atomic_write(path, std.bytes.of_str(content))?
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    stamp_of(meta)
+}
+
+/// Remove a note; a missing file is fine, but a changed fingerprint conflicts.
+pub fn delete_note(base_dir: str, id: str, expected: Option<marklight.domain.DiskStamp>) needs { std.sys.Fs } fails { StorageError } {
+    let path: str = note_path(base_dir, id)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => if kind is std.sys.IoKind.NotFound {
+            Option.None
+        } else {
+            fail io_error(kind, p)
+        },
+    }
+    let meta: std.sys.Stat = match meta_opt {
+        .None => return,
+        .Some(m) => m,
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        fail StorageError.InvalidName { message: id.clone() }
+    }
+    if expected is .Some(exp) {
+        if stamp_of(meta) != exp {
+            fail StorageError.ExternalConflict { id: id.clone() }
+        }
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if failed is .Some(e) {
+        if !(e.kind is std.sys.IoKind.NotFound) {
+            fail io_error(e.kind, e.path)
+        }
+    }
+}
+
+/// Result of renaming a note: its new id plus old/new archive keys.
+pub struct RenameResult {
+    pub new_id: str,
+    pub old_path: str,
+    pub new_path: str,
+}
+
+/// Rename a note to `new_raw`, refusing collisions.
+pub fn rename_note(base_dir: str, old_id: str, new_raw: str) -> RenameResult needs { std.sys.Fs } fails { StorageError } {
+    let new_id: str = validate_note_name(new_raw)?
+    let source: str = note_path(base_dir, old_id)?
+    let old_path: str = normalize_note_path(base_dir, old_id)
+    let new_path: str = normalize_note_path(base_dir, new_id)
+    if new_id != old_id {
+        let present: bool = try {
+            std.sys.Fs.exists(new_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if present {
+            fail StorageError.AlreadyExists { id: new_id.clone() }
+        }
+        let meta: std.sys.Stat = try {
+            std.sys.Fs.stat(source)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_error(kind, source),
+        }
+        if !(meta.kind is std.sys.FileKind.File) {
+            fail StorageError.InvalidName { message: old_id.clone() }
+        }
+        let failed: Option<std.sys.IoError> = try {
+            std.sys.Fs.rename(source, new_path)?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if failed is .Some(e) {
+            fail io_error(e.kind, e.path)
+        }
+    }
+    RenameResult { new_id: new_id.clone(), old_path: old_path, new_path: new_path }
+}
+
+// ---------------------------------------------------------------------------
+// Attachments (from attachments.rs)
+// ---------------------------------------------------------------------------
+
+/// Subdirectory holding imported and pasted attachments.
+pub const ATTACHMENTS_DIR: str = "attachments"
+
+/// Whether `path` ends in one of the supported image extensions.
+pub fn is_image_path(path: str) -> bool {
+    let n: u64 = path.len
+    let start: u64 = 0
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            break
+        }
+        start = i
+    }
+    let name: str = path[start..n].clone()
+    let m: u64 = name.len
+    let dot: Option<u64> = .None
+    let j: u64 = 0
+    while j < m {
+        if name.byte(j) == '.' {
+            dot = .Some(j)
+        }
+        j += 1
+    }
+    let idx: u64 = match dot {
+        .None => return false,
+        .Some(v) => v,
+    }
+    if idx == 0 {
+        return false
+    }
+    let ext: str = name[idx + 1..m].clone()
+    let lower: str = std.text.ascii_lower_str(ext)
+    lower == "png" || lower == "jpg" || lower == "jpeg" || lower == "gif" || lower == "webp"
+}
+
+/// Format a filesystem path as a Markdown link destination.
+pub fn format_markdown_destination(path: str) -> str {
+    let slashed: str = path.replace("\\", "/")
+    let special: bool = false
+    for c in slashed.chars() {
+        if c == 40u32 || c == 41u32 || c == 60u32 || c == 62u32
+            || std.text.is_whitespace(std.text.Char(c))
+        {
+            special = true
+        }
+    }
+    if !special {
+        return slashed
+    }
+    let out: str = "<"
+    for c in slashed.chars() {
+        if c == 60u32 {
+            out.push("\\<")
+        } else if c == 62u32 {
+            out.push("\\>")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push(">")
+    out
+}
+
+/// Validate PNG magic bytes.
+priv fn has_png_magic(bytes: [u8]) -> bool {
+    bytes.len >= 8u64
+        && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8
+}
+
+/// Store `bytes` under `base_dir/attachments/<name>`, deduplicating collisions.
+priv fn store_attachment(base_dir: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { StorageError } {
+    let dir: str = std.path.join(base_dir, ATTACHMENTS_DIR)
+    let made: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if made is .Some(e) {
+        fail io_error(e.kind, e.path)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let canon_dir: str = try {
+        std.sys.Fs.resolve(dir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    let canon_base: str = try {
+        std.sys.Fs.resolve(base_dir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    if !(canon_dir == canon_base || std.path.is_under_in(flavor, canon_dir, canon_base)) {
+        fail StorageError.InvalidBaseDir { message: "Attachments directory outside workspace" }
+    }
+    let nlen: u64 = name.len
+    let dot: Option<u64> = .None
+    let di: u64 = 0
+    while di < nlen {
+        if name.byte(di) == '.' {
+            dot = .Some(di)
+        }
+        di += 1
+    }
+    let stem: str = match dot {
+        .Some(i) => name[0..i].clone(),
+        .None => name.clone(),
+    }
+    let ext: str = match dot {
+        .Some(i) => name[i..nlen].clone(),
+        .None => "",
+    }
+    let filename: str = name.clone()
+    let n: u64 = 2
+    loop {
+        let path: str = std.path.join(dir, filename)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move opened {
+            .Ok(fd) => {
+                let wrote: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                let close_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.close(fd)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                let failure: Option<std.sys.IoError> = if wrote is .Some(e) {
+                    .Some(e)
+                } else {
+                    close_err
+                }
+                if failure is .Some(e) {
+                    let _ = try std.sys.Fs.remove(path)
+                    fail io_error(e.kind, e.path)
+                }
+                return "${ATTACHMENTS_DIR}/${filename}"
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    filename = "${stem}-${n}${ext}"
+                    n += 1
+                    continue
+                }
+                fail io_error(e.kind, e.path)
+            },
+        }
+    }
+}
+
+/// Save pasted PNG bytes as `attachments/pasted-image-<secs>.png` (deduplicated).
+pub fn save_pasted_image(base_dir: str, png_bytes: [u8], unix_secs: i64) -> str needs { std.sys.Fs } fails { StorageError } {
+    if !has_png_magic(png_bytes) {
+        fail StorageError.Io { message: "Invalid PNG image data" }
+    }
+    store_attachment(base_dir, "pasted-image-${unix_secs}.png", png_bytes)?
+}
+
+/// An imported attachment's workspace-relative path and whether it is an image.
+pub struct ImportedAttachment {
+    pub rel_path: str,
+    pub is_image: bool,
+}
+
+/// Import a file into the workspace attachments folder, or reuse a file already
+/// inside the workspace.
+pub fn import_attachment_file(base_dir: str, source_path: str) -> ImportedAttachment needs { std.sys.Fs } fails { StorageError } {
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(source_path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        fail StorageError.Io { message: "Attachment must be a regular file" }
+    }
+    let image: bool = is_image_path(source_path)
+    let made: Option<std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(base_dir)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if made is .Some(e) {
+        fail io_error(e.kind, e.path)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let canon_src: str = try {
+        std.sys.Fs.resolve(source_path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    let canon_base: str = try {
+        std.sys.Fs.resolve(base_dir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    if std.path.is_under_in(flavor, canon_src, canon_base) {
+        let rel: str = std.path.relative(canon_base, canon_src)
+        return ImportedAttachment { rel_path: rel.replace("\\", "/"), is_image: image }
+    }
+    let n: u64 = source_path.len
+    let start: u64 = 0
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let b: u8 = source_path.byte(i)
+        if b == '/' || b == '\\' {
+            break
+        }
+        start = i
+    }
+    let leaf: str = source_path[start..n].clone()
+    let cleaned: str = ""
+    for c in leaf.chars() {
+        if c == 47u32 || c == 92u32 || is_control_scalar(c) {
+            continue
+        }
+        cleaned.push_scalar(c)
+    }
+    let lead: u64 = 0
+    while lead < cleaned.len && cleaned.byte(lead) == '.' {
+        lead += 1
+    }
+    let name0: str = cleaned[lead..cleaned.len].clone()
+    let name: str = if name0.len == 0 { "attachment" } else { name0 }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(canon_src)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
+    }
+    let rel: str = store_attachment(base_dir, name, bytes)?
+    ImportedAttachment { rel_path: rel, is_image: image }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decode a path, rejecting invalid UTF-8.
+priv fn decode_percent(raw: str) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    let n: u64 = raw.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw.byte(i)
+        let step: u64 = 1
+        if b == '%' && i + 2 < n {
+            let hi: Option<u8> = hex_digit(raw.byte(i + 1))
+            let lo: Option<u8> = hex_digit(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push((h << 4) | l)
+                step = 3
+            } else {
+                out.push(b)
+            }
+        } else {
+            out.push(b)
+        }
+        i += step
+    }
+    try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        e => .None,
+    }
+}
+
+/// Resolve a Markdown media source to a local file path, enforcing workspace
+/// confinement for relative paths.
+pub fn resolve_media_path(base_dir: str, raw_src: str, home: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let trimmed: str = raw_src.trim()
+    let inner: str = if trimmed.len >= 2 && trimmed.starts_with("<") && trimmed.ends_with(">") {
+        trimmed[1..trimmed.len - 1].clone()
+    } else {
+        trimmed.clone()
+    }
+    let full: str = inner.trim()
+    let n: u64 = full.len
+    let cut: u64 = n
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = full.byte(i)
+        if b == '?' || b == '#' {
+            cut = i
+            break
+        }
+        i += 1
+    }
+    let raw: str = full[0..cut].clone()
+    if raw.len == 0 {
+        return .None
+    }
+    let lower: str = std.text.ascii_lower_str(raw.clone())
+    if lower.starts_with("http://") || lower.starts_with("https://")
+        || lower.starts_with("data:") || lower.starts_with("mailto:")
+    {
+        return .None
+    }
+    let file_url: bool = lower.starts_with("file://")
+    let payload: str = if file_url { raw[7..raw.len()].clone() } else { raw.clone() }
+    let decoded: str = match decode_percent(payload) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let decoded_abs: bool = std.path.is_abs_in(flavor, decoded)
+    let raw_abs: bool = std.path.is_abs_in(flavor, raw)
+    let candidate: str = if decoded_abs && (file_url || raw_abs) {
+        decoded.clone()
+    } else if file_url {
+        return .None
+    } else if raw.starts_with("~/") {
+        expand_tilde_in(decoded.clone(), home)
+    } else {
+        let joined: str = std.path.join(base_dir, decoded)
+        let resolved: str = match (try std.sys.Fs.resolve(joined)) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        let base_resolved: str = match (try std.sys.Fs.resolve(base_dir)) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        if !std.path.is_under_in(flavor, resolved, base_resolved) {
+            return .None
+        }
+        resolved
+    }
+    let is_file: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_file { .Some(candidate) } else { .None }
+}

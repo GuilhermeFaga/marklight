@@ -1,0 +1,702 @@
+/// Unit tests for `marklight.themes`: built-in palettes, Base16 YAML parser,
+/// theme discovery, WCAG contrast remediation, Omarchy adapter and fixtures.
+namespace marklight.themes
+
+priv fn tflat() -> str {
+    let digit = "0123456789abcdef"
+    let yaml: str = "scheme: 'A #1' # comment\nauthor: Jane Doe # author\n"
+    let i: u64 = 0
+    while i < 16 {
+        let d = digit[i..i + 1].clone()
+        yaml.push("base0$d: #aBcD0$d # mixed case\n")
+        i += 1
+    }
+    yaml
+}
+
+test "built-ins match the Rust palettes and widget colours" {
+    let expected_ids = [
+        "catppuccin-mocha", "catppuccin-latte", "tokyo-night-dark", "gruvbox-dark-medium",
+        "nord", "dracula", "rose-pine", "kanagawa",
+    ]
+    let themes = builtins()
+    assert themes.len() == 8
+    let i: u64 = 0
+    while i < 8 {
+        assert themes[i].id == expected_ids[i]
+        i += 1
+    }
+    assert themes[0].palette[0] == marklight.domain.rgb(0x1e, 0x1e, 0x2e)
+    assert themes[0].palette[5] == marklight.domain.rgb(0xcd, 0xd6, 0xf4)
+    assert themes[0].palette[13] == marklight.domain.rgb(0x89, 0xb4, 0xfa)
+    assert themes[1].palette[0] == marklight.domain.rgb(0xef, 0xf1, 0xf5)
+    assert themes[1].palette[5] == marklight.domain.rgb(0x4c, 0x4f, 0x69)
+    assert themes[1].palette[13] == marklight.domain.rgb(0x1e, 0x66, 0xf5)
+    assert themes[2].palette[0] == marklight.domain.rgb(0x1a, 0x1b, 0x26)
+    assert themes[2].palette[5] == marklight.domain.rgb(0xa9, 0xb1, 0xd6)
+    assert themes[2].palette[13] == marklight.domain.rgb(0x2a, 0xc3, 0xde)
+    assert themes[3].palette[0] == marklight.domain.rgb(0x28, 0x28, 0x28)
+    assert themes[3].palette[5] == marklight.domain.rgb(0xd5, 0xc4, 0xa1)
+    assert themes[3].palette[13] == marklight.domain.rgb(0x83, 0xa5, 0x98)
+    assert themes[4].palette[0] == marklight.domain.rgb(0x2e, 0x34, 0x40)
+    assert themes[4].palette[5] == marklight.domain.rgb(0xe5, 0xe9, 0xf0)
+    assert themes[4].palette[13] == marklight.domain.rgb(0x81, 0xa1, 0xc1)
+    assert themes[5].palette[0] == marklight.domain.rgb(0x28, 0x2a, 0x36)
+    assert themes[5].palette[5] == marklight.domain.rgb(0xf8, 0xf8, 0xf2)
+    assert themes[5].palette[13] == marklight.domain.rgb(0xbd, 0x93, 0xf9)
+    assert themes[6].palette[0] == marklight.domain.rgb(0x19, 0x17, 0x24)
+    assert themes[6].palette[5] == marklight.domain.rgb(0xe0, 0xde, 0xf4)
+    assert themes[6].palette[13] == marklight.domain.rgb(0xc4, 0xa7, 0xe7)
+    assert themes[7].palette[0] == marklight.domain.rgb(0x1f, 0x1f, 0x28)
+    assert themes[7].palette[5] == marklight.domain.rgb(0xdc, 0xd7, 0xba)
+    assert themes[7].palette[13] == marklight.domain.rgb(0x7e, 0x9c, 0xd8)
+
+    let j: u64 = 0
+    while j < 8 {
+        let colors = compute_colors(themes[j])
+        assert colors.is_dark == (themes[j].id != "catppuccin-latte")
+        let kit = build_kit_metrics(colors, .None)
+        assert kit.xs == 2.0 && kit.sm == 4.0 && kit.md == 6.0 && kit.lg == 8.0 && kit.xl == 10.0
+        assert kit.checkbox_size == marklight.domain.TASK_CHECKBOX_SIZE
+        assert kit.checkbox_border_width == 1.0
+        assert kit.control_border_width == 1.0
+        assert kit.popup_border_width == 2.0
+        assert kit.divider_width == 1.0
+        j += 1
+    }
+
+    let mocha = resolve_theme(themes, "catppuccin-mocha")
+    let colors = compute_colors(mocha)
+    let style = marklight.domain.OmarchyStyle.default()
+    let omarchy_kit = build_kit_metrics(colors, .Some(style))
+    assert omarchy_kit.xs == 0.0 && omarchy_kit.sm == 0.0 && omarchy_kit.md == 0.0
+    assert omarchy_kit.checkbox_size == marklight.domain.TASK_CHECKBOX_SIZE
+    assert omarchy_kit.checkbox_border_width == 1.0
+
+    let rounded = marklight.domain.OmarchyStyle { rounding: 6.0, control_border_width: 2.0, popup_border_width: 3.0 }
+    let rounded_kit = build_kit_metrics(colors, .Some(rounded))
+    assert rounded_kit.xs == 2.0 && rounded_kit.sm == 4.0 && rounded_kit.md == 6.0
+    assert rounded_kit.lg == 8.0 && rounded_kit.xl == 10.0
+    assert rounded_kit.control_border_width == 2.0
+    assert rounded_kit.popup_border_width == 3.0
+    assert rounded_kit.checkbox_border_width == 2.0
+
+    let scaled = marklight.domain.OmarchyStyle { rounding: 9.0, control_border_width: 4.0 }
+    let scaled_kit = build_kit_metrics(colors, .Some(scaled))
+    assert scaled_kit.xs == 3.0 && scaled_kit.sm == 6.0 && scaled_kit.md == 9.0
+    assert scaled_kit.lg == 12.0 && scaled_kit.xl == 15.0
+    assert scaled_kit.checkbox_border_width == 3.0
+}
+
+test "contrast on rendered surfaces meets WCAG thresholds" {
+    let themes = builtins()
+    let low_theme = marklight.domain.ThemeDefinition {
+        id: "low",
+        name: "Low",
+        author: "",
+        palette: [marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118)],
+    }
+    themes.push(low_theme)
+    let low2 = marklight.domain.ThemeDefinition {
+        id: "low2",
+        name: "Low 2",
+        author: "",
+        palette: [marklight.domain.rgb(80, 80, 80), marklight.domain.rgb(170, 170, 170), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118), marklight.domain.rgb(118, 118, 118)],
+    }
+    themes.push(low2)
+    for theme in themes {
+        let c = compute_colors(theme)
+        let fgs = [c.text_primary, c.text_strong, c.text_high, c.heading, c.accent, c.danger, c.italic_accent, c.list_marker, c.archived_badge]
+        for fg in fgs {
+            assert contrast(fg, c.editor_bg) >= 4.5
+        }
+        assert contrast(c.code_fg, c.code_bg) >= 4.5
+        assert contrast(c.text_muted, c.sidebar_bg) >= 3.0
+        assert contrast(c.text_muted, c.editor_bg) >= 3.0
+    }
+}
+
+test "flat and nested Base16 formats agree" {
+    let legacy = parse_base16_yaml("test", tflat())?
+    assert legacy.name == "A #1"
+    assert legacy.author == "Jane Doe"
+    let upper = "0123456789ABCDEF"
+    let yaml: str = "system: \"base16\"\nname: \"A #1\"\nauthor: 'Jane Doe'\npalette:\n"
+    let i: u64 = 0
+    while i < 16 {
+        let d = upper[i..i + 1].clone()
+        let value: str = if i % 2 == 0 {
+            "'#abcd0$d'"
+        } else {
+            "\"abcd0$d\""
+        }
+        yaml.push("  base0$d: $value # comment\n")
+        assert legacy.palette[i] == marklight.domain.rgb(171, 205, i.to_u8())
+        i += 1
+    }
+    let nested = parse_base16_yaml("test", yaml)?
+    assert nested.id == legacy.id
+    assert nested.name == legacy.name
+    assert nested.author == legacy.author
+    let j: u64 = 0
+    while j < 16 {
+        assert nested.palette[j] == legacy.palette[j]
+        j += 1
+    }
+}
+
+test "bad Base16 slots are named" {
+    let bads = ["abc", "00000z", "11223344", "'abcdef"]
+    for bad in bads {
+        let yaml = tflat().replace("#aBcD00", bad)
+        let msg = try {
+            let _ = parse_base16_yaml("x", yaml)?
+            ""
+        } catch {
+            e => e.message
+        }
+        assert msg.contains("base00")
+    }
+    let flat = tflat()
+    let cut = flat.split("base0f")
+    assert cut.len() == 2
+    let msg = try {
+        let _ = parse_base16_yaml("x", cut[0])?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert msg.contains("base0F")
+}
+
+test "omarchy palette meets the contrast contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-omarchy-contrast")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let theme_dir = std.path.join(root, "state/omarchy/current/theme")
+        std.sys.Fs.make_dir_all(theme_dir)?
+        let colors = "
+mode = \"dark\"
+accent = \"#333333\"
+selection = \"#1c1c1c\"
+muted = \"#111111\"
+background = \"#050505\"
+dark_background = \"#080808\"
+foreground = \"#444444\"
+dark_foreground = \"#222222\"
+light_foreground = \"#3a3a3a\"
+bright_foreground = \"#4a4a4a\"
+red = \"#220000\"
+yellow = \"#222200\"
+green = \"#002200\"
+cyan = \"#002222\"
+blue = \"#000022\"
+magenta = \"#220022\"
+"
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), colors)?
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        let snapshot = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        let c = compute_colors_for(snapshot.definition.clone(), .Some(snapshot))
+        let fgs = [c.text_primary, c.text_strong, c.text_high, c.heading, c.accent, c.danger, c.italic_accent, c.list_marker, c.archived_badge]
+        for fg in fgs {
+            assert contrast(fg, c.editor_bg) >= 4.5
+        }
+        assert contrast(c.code_fg, c.code_bg) >= 4.5
+        assert contrast(c.text_muted, c.sidebar_bg) >= 3.0
+        assert contrast(c.text_muted, c.editor_bg) >= 3.0
+    }
+}
+
+test "discovery orders overrides and isolates errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-discovery")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let dir = std.path.join(root, "themes")
+        let missing = discover_themes(dir)
+        assert missing.errors.len() == 0
+        std.sys.Fs.make_dir_all(dir)?
+        let files = ["zulu.yaml", "catppuccin-mocha.yml", "alpha.yml", "ignored.txt"]
+        for file in files {
+            std.sys.write_text(std.path.join(dir, file), tflat())?
+        }
+        std.sys.write_text(std.path.join(dir, "nord.yaml"), "base00: bad")?
+        let result = discover_themes(dir)
+        assert result.errors.len() == 1
+        assert result.errors[0].contains("nord.yaml")
+        let themes = result.themes
+        assert themes.len() == 10
+        assert themes[0].name == "A #1"
+        assert themes[8].id == "alpha"
+        assert themes[9].id == "zulu"
+        assert resolve_theme(themes, "nord").name == "Nord"
+        assert resolve_theme(themes, "missing").id == marklight.domain.DEFAULT_THEME_ID
+        let tail = themes.slice(8, 10)
+        assert resolve_theme(tail, "missing").id == "alpha"
+    }
+}
+
+test "parse_color and parse_gradient_first cover hex, rgb, gradients and unicode" {
+    assert tm_parse_color("#1E1E2E") == .Some(marklight.domain.rgb(0x1e, 0x1e, 0x2e))
+    assert tm_parse_color("1e1e2eff") == .Some(marklight.domain.rgb(0x1e, 0x1e, 0x2e))
+    assert tm_parse_color("rgb(255, 128, 0)") == .Some(marklight.domain.rgb(255, 128, 0))
+    assert tm_parse_color("rgba(8a8588ee)") == .Some(marklight.domain.rgb(0x8a, 0x85, 0x88))
+    assert tm_parse_color("rgb(50%, 0%, 100%)") == .Some(marklight.domain.rgb(128, 0, 255))
+    assert tm_parse_gradient_first("rgba(8a8588ee) rgba(e2dddcee) 45deg") == .Some(marklight.domain.rgb(0x8a, 0x85, 0x88))
+    assert tm_parse_color("0xffa8b0c0") == .Some(marklight.domain.rgb(0xa8, 0xb0, 0xc0))
+    assert tm_parse_gradient_first("0xffa8b0c0 rgb(10,20,300,0.5) accent -12.5deg") == .Some(marklight.domain.rgb(0xa8, 0xb0, 0xc0))
+    let bads = ["not-a-color", "ééé", "🎨🎨", "rgb(é,0,0)", "rgb(inf,0,0)", "rgb(NaN,1,2)", "rgba(zzzzzzzz)"]
+    for bad in bads {
+        assert tm_parse_color(bad).is_none()
+    }
+}
+
+test "discovers modern Omarchy theme, shell borders and lua geometry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-modern")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        let theme_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+        std.sys.Fs.make_dir_all(theme_dir)?
+        let colors = "
+accent = \"#aabbcc\"
+background = \"#101418\"
+foreground = \"#eef2f5\"
+hyprland_active_border = \"#ff66aa #00ccff 45deg\"
+active_tab_background = \"#1a2028\"
+"
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), colors)?
+        std.sys.write_text(std.path.join(paths.state_home, "omarchy/current/theme.name"), "tea-house\n")?
+        let shell = "
+[controls]
+normal-border = \"0xffffffff rgb(10,20,300,0.5) 45deg\"
+normal-border-alpha = 0.4
+normal-border-width = 2
+hover-cursor-fill-alpha = 0.1
+selected-fill-alpha = 0.2
+
+[popups]
+border-width = 3
+
+[hyprland]
+active-border = \"#112233\"
+"
+        std.sys.write_text(std.path.join(theme_dir, "shell.toml"), shell)?
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(std.path.join(paths.config_home, "hypr/looknfeel.lua"), "-- rounding = 99\nlocal label = \"border_size = 77\"\nhl.config({ decoration = { rounding = 6 }, general = { border_size = 3 } })\n")?
+
+        let snapshot = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert snapshot.definition.id == marklight.domain.OMARCHY_THEME_ID
+        assert snapshot.definition.name == "Omarchy · Tea House"
+        assert snapshot.definition.palette[0] == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert snapshot.definition.palette[13] == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+        assert snapshot.style.rounding == 6.0
+        assert snapshot.style.window_border_width == 3.0
+        assert snapshot.style.control_border_width == 2.0
+        assert snapshot.style.popup_border_width == 3.0
+        assert snapshot.style.active_border == .Some(marklight.domain.rgb(0xff, 0x66, 0xaa))
+        assert snapshot.style.border_strong_override == .Some(marklight.domain.rgb(112, 114, 116))
+        assert snapshot.style.hover_bg_override == .Some(marklight.domain.rgb(38, 42, 46))
+        assert snapshot.style.border_override == .Some(marklight.domain.rgb(56, 60, 64))
+        assert snapshot.style.active_tab_bg_override == .Some(marklight.domain.rgb(0x1a, 0x20, 0x28))
+        assert snapshot.style.strike_override == .Some(marklight.domain.rgb(112, 114, 116))
+
+        let toggles = std.path.join(paths.state_home, "omarchy/toggles/hypr")
+        std.sys.Fs.make_dir_all(toggles)?
+        std.sys.write_text(std.path.join(toggles, "corners-sharp.lua"), "hl.config({ decoration = { rounding = 0 } })\n")?
+        let sharp = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert sharp.style.rounding == 0.0
+        assert sharp.style.window_border_width == 3.0
+        let sharp_style = sharp.style
+        let colors_sharp = compute_colors_for(sharp.definition.clone(), .Some(sharp))
+        assert colors_sharp.border == marklight.domain.rgb(56, 60, 64)
+        assert colors_sharp.border_strong == marklight.domain.rgb(112, 114, 116)
+        assert colors_sharp.hover_bg == marklight.domain.rgb(38, 42, 46)
+        assert colors_sharp.strike == marklight.domain.rgb(112, 114, 116)
+        assert colors_sharp.active_tab_bg == marklight.domain.rgb(0x1a, 0x20, 0x28)
+        let sharp_kit = build_kit_metrics(colors_sharp, .Some(sharp_style))
+        assert sharp_kit.sm == 0.0
+    }
+}
+
+test "discovers classic config Omarchy theme, conf geometry and toggles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-classic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        let theme_dir = marklight.domain.OmarchyPaths.classic_theme_dir(paths)
+        std.sys.Fs.make_dir_all(theme_dir)?
+        let colors = "
+accent = \"#7aa2f7\"
+foreground = \"#a9b1d6\"
+background = \"#1a1b26\"
+selection_background = \"#7aa2f7\"
+color1 = \"#f7768e\"
+color2 = \"#9ece6a\"
+color3 = \"#e0af68\"
+color4 = \"#7aa2f7\"
+color5 = \"#ad8ee6\"
+color6 = \"#449dab\"
+color8 = \"#444b6a\"
+color15 = \"#acb0d0\"
+"
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), colors)?
+        std.sys.write_text(std.path.join(paths.config_home, "omarchy/current/theme.name"), "tokyo-night\n")?
+        std.sys.write_text(std.path.join(theme_dir, "hyprland.conf"), "$$activeBorderColor = rgb(7aa2f7)\ngeneral { col.active_border = $$activeBorderColor }\n")?
+        let default_conf = std.path.join(paths.install_root, "default/hypr/looknfeel.conf")
+        std.sys.Fs.make_dir_all(std.path.join(paths.install_root, "default/hypr"))?
+        std.sys.write_text(default_conf, "$$activeBorderColor = rgba(000000ff)\ngeneral {\n  border_size = 2\n  col.active_border = $$activeBorderColor\n}\ndecoration { rounding = 3 }\n")?
+        let user_conf = std.path.join(paths.config_home, "hypr/looknfeel.conf")
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(user_conf, "# rounding = 99\ngeneral {\n  border_size = 4\n  col.active_border = rgb(112233)\n}\ndecoration { rounding = 10 }\n")?
+
+        let snapshot = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert snapshot.definition.name == "Omarchy · Tokyo Night"
+        let p = snapshot.definition.palette
+        assert p[0] == marklight.domain.rgb(0x1a, 0x1b, 0x26)
+        assert p[2] == marklight.domain.rgb(0x7a, 0xa2, 0xf7)
+        assert p[4] == marklight.domain.rgb(0x44, 0x4b, 0x6a)
+        assert p[5] == marklight.domain.rgb(0xa9, 0xb1, 0xd6)
+        assert p[7] == marklight.domain.rgb(0xac, 0xb0, 0xd0)
+        assert p[8] == marklight.domain.rgb(0xf7, 0x76, 0x8e)
+        assert p[13] == marklight.domain.rgb(0x7a, 0xa2, 0xf7)
+        assert p[15] == marklight.domain.rgb(112, 88, 52)
+        assert snapshot.style.rounding == 10.0
+        assert snapshot.style.window_border_width == 4.0
+        assert snapshot.style.control_border_width == 1.0
+        assert snapshot.style.popup_border_width == 2.0
+        assert snapshot.style.active_border == .Some(marklight.domain.rgb(0x11, 0x22, 0x33))
+
+        let toggles = std.path.join(paths.state_home, "omarchy/toggles/hypr")
+        std.sys.Fs.make_dir_all(toggles)?
+        let toggle = std.path.join(toggles, "corners-sharp.conf")
+        std.sys.write_text(toggle, "decoration { rounding = 0 }\n")?
+        let sharp = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert sharp.style.rounding == 0.0
+        assert sharp.style.window_border_width == 4.0
+        std.sys.Fs.remove(toggle)?
+
+        std.sys.write_text(user_conf, "general { border_size = 999 }\ndecoration { rounding = -4 }\n")?
+        let clamped = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert clamped.style.window_border_width == 16.0
+        assert clamped.style.rounding == 0.0
+        assert clamped.style.active_border == .Some(marklight.domain.rgb(0x7a, 0xa2, 0xf7))
+
+        std.sys.Fs.remove(user_conf)?
+        std.sys.Fs.remove_tree(theme_dir)?
+        let staged = std.path.join(paths.config_home, "omarchy/themes/tokyo-night")
+        std.sys.Fs.make_dir_all(staged)?
+        std.sys.write_text(std.path.join(staged, "colors.toml"), "background = '#101418'\nforeground = '#eef2f5'\naccent = '#aabbcc'\n")?
+        std.sys.write_text(std.path.join(staged, "hyprland.conf"), "decoration { rounding = 6 }\n")?
+        match discover_omarchy(paths) {
+            .Absent => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "Omarchy layout precedence and invalid or missing colours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-precedence")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        match discover_omarchy(paths) {
+            .Absent => {}
+            _ => assert false,
+        }
+        let state_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.write_text(std.path.join(state_dir, "colors.toml"), "background = '#101418'\nforeground = '#eef2f5'\naccent = '#112233'\n")?
+        std.sys.write_text(std.path.join(paths.state_home, "omarchy/current/theme.name"), "modern\n")?
+        let classic_dir = marklight.domain.OmarchyPaths.classic_theme_dir(paths)
+        std.sys.Fs.make_dir_all(classic_dir)?
+        std.sys.write_text(std.path.join(classic_dir, "colors.toml"), "background = '#202428'\nforeground = '#eef2f5'\naccent = '#aabbcc'\n")?
+        std.sys.write_text(std.path.join(paths.config_home, "omarchy/current/theme.name"), "classic\n")?
+
+        let modern = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert modern.definition.name == "Omarchy · Modern"
+        assert modern.definition.palette[13] == marklight.domain.rgb(0x11, 0x22, 0x33)
+
+        std.sys.write_text(std.path.join(state_dir, "colors.toml"), "not toml = [")?
+        match discover_omarchy(paths) {
+            .Failed(message) => {
+                assert message.contains("colors.toml")
+                assert message.contains("state")
+            }
+            _ => assert false,
+        }
+        std.sys.Fs.remove_tree(state_dir)?
+        let classic = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert classic.definition.name == "Omarchy · Classic"
+        assert classic.definition.palette[13] == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+
+        std.sys.write_text(std.path.join(classic_dir, "colors.toml"), "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n")?
+        match discover_omarchy(paths) {
+            .Failed(message) => assert message.contains("missing accent"),
+            _ => assert false,
+        }
+        std.sys.write_text(std.path.join(classic_dir, "colors.toml"), "background = '#101418'\nforeground = '#ffffff'\naccent = '#aabbcc'\nred = 'oops'\n")?
+        match discover_omarchy(paths) {
+            .Failed(message) => assert message.contains("red"),
+            _ => assert false,
+        }
+        std.sys.Fs.remove_tree(std.path.join(root, "config"))?
+        match discover_omarchy(paths) {
+            .Absent => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "modern active border from colors.toml and lua local" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-lumon")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        let theme_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+        std.sys.Fs.make_dir_all(theme_dir)?
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), "accent = '#8bc9eb'\nbackground = '#16242d'\nforeground = '#d6e2ee'\nactive_border_color = '#f2fcff'\n")?
+        let themed = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert themed.style.active_border == .Some(marklight.domain.rgb(0xf2, 0xfc, 0xff))
+
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), "accent = '#8bc9eb'\nbackground = '#16242d'\nforeground = '#d6e2ee'\n")?
+        let accent = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert accent.style.active_border == .Some(marklight.domain.rgb(0x8b, 0xc9, 0xeb))
+
+        std.sys.write_text(std.path.join(theme_dir, "hyprland.lua"), "\nlocal active_border_color = \"rgb(f2fcff)\"\nhl.config({\n  general = { col = { active_border = active_border_color } },\n})\n")?
+        let local = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert local.style.active_border == .Some(marklight.domain.rgb(0xf2, 0xfc, 0xff))
+    }
+}
+
+test "conf expansion is exact and bounded" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("color", "rgb(112233)")
+    assert tm_conf_expand("$$color $$colorish", vars) == "rgb(112233) $$colorish"
+    let index: u64 = 0
+    while index < 12 {
+        let previous: str = if index == 0 { "$$color" } else { "$$v${index - 1}" }
+        let expanded = tm_conf_expand("$previous$previous", vars)
+        assert expanded.len() <= 512
+        vars.insert("v$index", expanded)
+        index += 1
+    }
+}
+
+test "non-finite shell values use defaults and finite geometry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("themes-finite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "omarchy"),
+        )
+        let theme_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+        std.sys.Fs.make_dir_all(theme_dir)?
+        std.sys.write_text(std.path.join(theme_dir, "colors.toml"), "background = '#101418'\nforeground = '#eef2f5'\naccent = '#aabbcc'\n")?
+        std.sys.write_text(std.path.join(theme_dir, "shell.toml"), "[controls]\nnormal-border-alpha = \"inf\"\nnormal-border-width = \"inf\"\nhover-cursor-fill-alpha = \"NaN\"\nselected-fill-alpha = \"inf\"\n[popups]\nborder-width = \"NaN\"\n")?
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(std.path.join(paths.config_home, "hypr/looknfeel.lua"), "hl.config({ decoration = { rounding = 1e999 }, general = { border_size = 1e999 } })\n")?
+        let snapshot = match discover_omarchy(paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert snapshot.style.rounding == 0.0
+        assert snapshot.style.window_border_width == 2.0
+        assert snapshot.style.control_border_width == 1.0
+        assert snapshot.style.popup_border_width == 2.0
+        assert snapshot.style.rounding.is_finite()
+        assert snapshot.style.window_border_width.is_finite()
+        assert snapshot.style.control_border_width.is_finite()
+        assert snapshot.style.popup_border_width.is_finite()
+        assert snapshot.style.hover_bg_override == .Some(tm_mix(marklight.domain.rgb(0x10, 0x14, 0x18), marklight.domain.rgb(0xee, 0xf2, 0xf5), 0.08))
+        assert snapshot.style.active_tab_bg_override == .Some(tm_mix(marklight.domain.rgb(0x10, 0x14, 0x18), marklight.domain.rgb(0xee, 0xf2, 0xf5), 0.18))
+    }
+}
+
+priv fn tcopy_opt(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try {
+        let t = std.sys.Fs.read_text(src)?
+        std.sys.write_text(dst, t)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+test "bench fixtures discover 40 themes, 2 errors and an Omarchy theme" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let env_paths = default_omarchy_paths()
+        assert env_paths.config_home.len() > 0
+        assert env_paths.state_home.len() > 0
+        assert env_paths.install_root.len() > 0
+        let discovery = discover_themes("/tmp/marklight-bench-fixtures/themes_dir")
+        assert discovery.themes.len() == 40
+        assert discovery.errors.len() == 2
+        let root = "/tmp/marklight-bench-fixtures/omarchy_root"
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(root, "config"),
+            std.path.join(root, "state"),
+            std.path.join(root, "install"),
+        )
+        match discover_omarchy(paths) {
+            .Ready(s) => {
+                assert s.definition.name == "Omarchy · Tea House"
+                assert s.style.rounding > 0.0
+                assert s.definition.palette[0] != marklight.domain.rgb(0, 0, 0)
+                assert s.definition.palette[13] != marklight.domain.rgb(0, 0, 0)
+                let colors = compute_colors_for(s.definition.clone(), .Some(s))
+                assert colors.editor_bg != marklight.domain.rgb(0, 0, 0)
+                assert colors.accent != marklight.domain.rgb(0, 0, 0)
+            }
+            .Failed(message) => {
+                // The fixture's accent "rgba(170bbccff)" has 9 hex digits; the Rust
+                // reference parse_color rejects it, so parity keeps the same verdict.
+                assert message.contains("accent")
+            }
+            .Absent => assert false,
+        }
+
+        // Same fixture tree with a valid accent must resolve with non-zero geometry/colors.
+        let td = std.r#test.TempDir.with_prefix("themes-fixture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tmp = std.r#test.TempDir.path(td)
+        let cfg = std.path.join(tmp, "config")
+        let st = std.path.join(tmp, "state")
+        let inst = std.path.join(tmp, "install")
+        std.sys.Fs.make_dir_all(std.path.join(cfg, "hypr"))?
+        std.sys.Fs.make_dir_all(std.path.join(inst, "default/hypr"))?
+        std.sys.Fs.make_dir_all(std.path.join(st, "omarchy/current/theme"))?
+        std.sys.Fs.make_dir_all(std.path.join(st, "omarchy/toggles/hypr"))?
+        let _ = tcopy_opt(std.path.join(root, "config/hypr/looknfeel.lua"), std.path.join(cfg, "hypr/looknfeel.lua"))
+        let _ = tcopy_opt(std.path.join(root, "install/default/hypr/looknfeel.lua"), std.path.join(inst, "default/hypr/looknfeel.lua"))
+        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme.name"), std.path.join(st, "omarchy/current/theme.name"))
+        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme/shell.toml"), std.path.join(st, "omarchy/current/theme/shell.toml"))
+        let _ = tcopy_opt(std.path.join(root, "state/omarchy/current/theme/hyprland.lua"), std.path.join(st, "omarchy/current/theme/hyprland.lua"))
+        let fixture_colors = std.sys.Fs.read_text(std.path.join(root, "state/omarchy/current/theme/colors.toml"))?
+        let patched = fixture_colors.replace("rgba(170bbccff)", "#aabbcc")
+        std.sys.write_text(std.path.join(st, "omarchy/current/theme/colors.toml"), patched)?
+        let fixture_toggles = std.sys.Fs.list(std.path.join(root, "state/omarchy/toggles/hypr"))?
+        for entry in fixture_toggles {
+            let name = entry.name.clone()
+            if name.ends_with(".lua") {
+                let _ = tcopy_opt(std.path.join(std.path.join(root, "state/omarchy/toggles/hypr"), name), std.path.join(std.path.join(st, "omarchy/toggles/hypr"), name))
+            }
+        }
+        let tmp_paths = marklight.domain.OmarchyPaths.new(cfg, st, inst)
+        let snapshot = match discover_omarchy(tmp_paths) {
+            .Ready(s) => s,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert snapshot.definition.name == "Omarchy · Tea House"
+        assert snapshot.style.rounding == 12.0
+        assert snapshot.style.window_border_width == 5.0
+        assert snapshot.style.control_border_width == 2.0
+        assert snapshot.style.popup_border_width == 3.0
+        assert snapshot.definition.palette[0] == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert snapshot.definition.palette[13] == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+        let colors = compute_colors_for(snapshot.definition.clone(), .Some(snapshot))
+        assert colors.editor_bg == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert colors.accent == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+    }
+}

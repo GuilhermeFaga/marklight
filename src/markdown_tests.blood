@@ -1,0 +1,609 @@
+namespace marklight.markdown
+
+priv fn test_colors() -> marklight.domain.ThemeColors {
+    marklight.domain.ThemeColors {
+        is_dark: true,
+        editor_bg: marklight.domain.rgb(0, 0, 0),
+        sidebar_bg: marklight.domain.rgb(0, 0, 0),
+        tab_bar_bg: marklight.domain.rgb(0, 0, 0),
+        active_tab_bg: marklight.domain.rgb(0, 0, 0),
+        hover_bg: marklight.domain.rgb(0, 0, 0),
+        selection_bg: marklight.domain.rgb(0, 0, 0),
+        border: marklight.domain.rgb(0, 0, 0),
+        border_strong: marklight.domain.rgb(1, 1, 1),
+        text_muted: marklight.domain.rgb(2, 2, 2),
+        text_primary: marklight.domain.rgb(3, 3, 3),
+        text_strong: marklight.domain.rgb(4, 4, 4),
+        text_high: marklight.domain.rgb(5, 5, 5),
+        danger: marklight.domain.rgb(6, 6, 6),
+        list_marker: marklight.domain.rgb(7, 7, 7),
+        heading: marklight.domain.rgb(8, 8, 8),
+        code_fg: marklight.domain.rgb(9, 9, 9),
+        code_bg: marklight.domain.rgb(10, 10, 10),
+        quote_rule: marklight.domain.rgb(11, 11, 11),
+        accent: marklight.domain.rgb(12, 12, 12),
+        italic_accent: marklight.domain.rgb(13, 13, 13),
+        archived_badge: marklight.domain.rgb(14, 14, 14),
+        strike: marklight.domain.rgb(15, 15, 15),
+    }
+}
+
+priv fn c_rgb(v: u8) -> marklight.domain.Rgb {
+    marklight.domain.rgb(v, v, v)
+}
+
+priv fn preview(s: str) -> marklight.domain.LiveDecorations {
+    compute_live_decorations(s, 18446744073709551615u64, 18446744073709551615u64, test_colors())
+}
+
+priv fn find_span(s: str, spans: Vec<marklight.domain.StyleSpan>, fragment: str) -> marklight.domain.StyleSpan {
+    let i: u64 = 0
+    while i < spans.len() {
+        let sp = spans[i]
+        if s[sp.start..sp.end] == fragment { return sp }
+        i += 1
+    }
+    assert(false)
+    marklight.domain.StyleSpan.new(0, 0)
+}
+
+priv fn has_replacement(d: marklight.domain.LiveDecorations, s: str, start: u64, end: u64, want: str) -> bool {
+    let i: u64 = 0
+    while i < d.replacements.len() {
+        let r = d.replacements[i]
+        if r.start == start && r.end == end && r.text == want { return true }
+        i += 1
+    }
+    false
+}
+
+test "pointer targets follow source on active and inactive lines" {
+    let s = "- [ ] [café](a)\r\n- [x] 🙂 [β](b) [](empty)\n```\n- [ ] [no](c)\n```"
+    let active: u64 = 0
+    while active <= 1u64 {
+        let live = compute_live_decorations(s, active, active, test_colors())
+        assert(live.links.len() == 4u64)
+        assert(s[live.links[0].start..live.links[0].end] == "- [ ] ")
+        assert(s[live.links[1].start..live.links[1].end] == "café")
+        assert(s[live.links[2].start..live.links[2].end] == "- [x] ")
+        assert(s[live.links[3].start..live.links[3].end] == "β")
+        assert(live.links[0].url == "task:2")
+        assert(live.links[1].url == "a")
+        assert(live.links[2].url == "task:20")
+        assert(live.links[3].url == "b")
+        let i: u64 = 1
+        while i < live.links.len() {
+            assert(live.links[i - 1u64].end <= live.links[i].start)
+            i += 1
+        }
+        active += 1
+    }
+}
+
+test "image widgets anchor to the final source line" {
+    let s = "🙂 ![alt](attachments/pic.png) 尾\r\n![](<attachments/my pic.png>)\r\n```\r\n![not](an-image)\r\n```\r\n![**猫** `🐈`\n夜](cat.png)"
+    let live = preview(s)
+    assert(live.images.len() == 3u64)
+    assert(s[live.images[0].start..live.images[0].end] == "![alt](attachments/pic.png)")
+    assert(live.images[0].alt == "alt")
+    assert(live.images[0].src == "attachments/pic.png")
+    assert(live.images[0].line_end == (s.find("\r") ?? 0u64))
+    assert(live.images[1].alt == "")
+    assert(live.images[1].src == "attachments/my pic.png")
+    assert(live.images[1].line_end == (s.find("\r\n```") ?? 0u64))
+    assert(live.images[2].alt == "猫 🐈夜")
+    assert(live.images[2].src == "cat.png")
+    assert(live.images[2].line_end == s.len())
+    assert(live.conceal.is_empty())
+    let sp0 = find_span(s, live.spans, "![**猫** `🐈`\n夜](cat.png)")
+    assert(sp0.color == .Some(c_rgb(2).to_rgba()))
+    let raw_spans = compute_raw_spans(s, test_colors())
+    assert(find_span(s, raw_spans, "attachments/my pic.png").color == .Some(c_rgb(12).to_rgba()))
+    let mid = compute_live_decorations(s, 1u64, 1u64, test_colors())
+    assert(find_span(s, mid.spans, "attachments/my pic.png").color == .Some(c_rgb(12).to_rgba()))
+}
+
+priv fn check_box_case(indent: str, marker: str, next: bool) {
+    let prefix = "Olá 🚀\r\n\r\n"
+    let s = "${prefix}${indent}${marker}猫\r\n"
+    let start = prefix.len() + indent.len()
+    let bracket = s.find("[") ?? 0u64
+    let byte: u64 = 0
+    while byte <= s.len() {
+        let got = task_checkbox_at_byte(s, byte)
+        let expected = byte >= start && byte < start + marker.len()
+        if expected {
+            assert(got.is_some())
+            let tm = match got { .Some(x) => x, .None => TaskMarker { checked: false, marker_offset: 0, marker_end: 0, bullet: 0, indent_end: 0 } }
+            assert(tm.marker_offset == bracket)
+            assert(tm.checked == next)
+            assert(tm.indent_end == start)
+            assert(tm.bullet == marker.byte(0))
+        } else {
+            assert(got.is_none())
+        }
+        byte += 1
+    }
+}
+
+test "checkbox hits only the rendered marker" {
+    check_box_case("", "- [ ] ", true)
+    check_box_case("", "- [x] ", false)
+    check_box_case("", "* [X] ", false)
+    check_box_case("  ", "+ [ ] ", true)
+    check_box_case("\t", "-\t[~] ", true)
+    let t = task_checkbox_at_byte("- [ ]\r\n", 4u64)
+    assert(t.is_some())
+    let tm = match t { .Some(x) => x, .None => TaskMarker { checked: false, marker_offset: 0, marker_end: 0, bullet: 0, indent_end: 0 } }
+    assert(tm.marker_offset == 2u64 && tm.checked == true)
+    assert(task_checkbox_at_byte("- [ ]  text", 6u64).is_none())
+    assert(task_checkbox_at_byte("- [ ]", 18446744073709551615u64).is_none())
+    for s in ["- [ ]text", "-[ ] text", "- [?] text", "```\n- [ ] text\n```", "~~~\n- [ ] text"] {
+        let b = s.find("[") ?? 0u64
+        assert(task_checkbox_at_byte(s, b).is_none())
+    }
+    // fenced code inside a list item still suppresses checkbox hits
+    let list_fence = "- ```\n  - [ ] inside\n  ```\n"
+    let inside = list_fence.find("[ ]") ?? 0u64
+    assert(task_checkbox_at_byte(list_fence, inside).is_none())
+}
+
+test "checkbox updates preserve unicode and reject stale offsets" {
+    let original = "🚀\r\n- [ ] café [?]"
+    let bracket = original.find("[") ?? 0u64
+    let toggled = toggle_task_checkbox(original, bracket, true)
+    assert(toggled.is_some())
+    let s = match toggled { .Some(v) => v, .None => "" }
+    assert(s == "🚀\r\n- [x] café [?]")
+    assert(s.len() == original.len())
+    let back = toggle_task_checkbox(s, bracket, false)
+    assert(back.is_some())
+    let s2 = match back { .Some(v) => v, .None => "" }
+    let qm = s2.find("?") ?? 0u64
+    let last_bracket = qm - 1u64
+    assert(toggle_task_checkbox(s2, 1u64, true).is_none())
+    assert(toggle_task_checkbox(s2, bracket + 1u64, true).is_none())
+    assert(toggle_task_checkbox(s2, last_bracket, true).is_none())
+    assert(toggle_task_checkbox(s2, s2.len() - 1u64, true).is_none())
+    assert(toggle_task_checkbox(s2, s2.len(), true).is_none())
+    assert(toggle_task_checkbox(s2, 18446744073709551615u64, true).is_none())
+    assert(s2 == original)
+}
+
+priv fn applied_task_enter(src: str, sel_start: u64, sel_end: u64) -> (str, u64, bool) {
+    let plan_opt = task_enter(src, sel_start, sel_end)
+    if plan_opt is .Some(plan) {
+        assert(plan.caret == plan.replace_start + plan.insert.len())
+        let out = src[0..plan.replace_start].clone()
+        out.push(plan.insert)
+        out.push(src[plan.replace_end..src.len()])
+        return (out, plan.caret, true)
+    }
+    ("", 0, false)
+}
+
+test "enter on a task continues the checklist with the same prefix" {
+    let s1 = "- [ ] one"
+    let r1 = applied_task_enter(s1, s1.len(), s1.len())
+    assert(r1.2 && r1.0 == "- [ ] one\n- [ ] " && r1.1 == r1.0.len())
+    let s2 = "- [x] done"
+    let r2 = applied_task_enter(s2, s2.len(), s2.len())
+    assert(r2.2 && r2.0 == "- [x] done\n- [ ] " && r2.1 == r2.0.len())
+    let s3 = "* [X] café 🚀"
+    let r3 = applied_task_enter(s3, s3.len(), s3.len())
+    assert(r3.2 && r3.0 == "* [X] café 🚀\n* [ ] " && r3.1 == r3.0.len())
+    let s4 = "  + [~] tarefa"
+    let r4 = applied_task_enter(s4, s4.len(), s4.len())
+    assert(r4.2 && r4.0 == "  + [~] tarefa\n  + [ ] " && r4.1 == r4.0.len())
+    let s5 = "\t- [ ] a"
+    let r5 = applied_task_enter(s5, s5.len(), s5.len())
+    assert(r5.2 && r5.0 == "\t- [ ] a\n\t- [ ] " && r5.1 == r5.0.len())
+}
+
+test "enter on a task splits at caret and selection preserving unicode" {
+    let src1 = "- [x] hello world"
+    let at1 = src1.find("w") ?? 0u64
+    let r1 = applied_task_enter(src1, at1, at1)
+    assert(r1.2 && r1.0 == "- [x] hello \n- [ ] world")
+    assert(r1.1 == (r1.0.find("world") ?? 0u64))
+    let src2 = "- [ ] café 🚀 fim"
+    let at2 = src2.find("fim") ?? 0u64
+    let r2 = applied_task_enter(src2, at2, at2)
+    assert(r2.2 && r2.0 == "- [ ] café 🚀 \n- [ ] fim")
+    assert(r2.1 == (r2.0.find("fim") ?? 0u64))
+    let src3 = "- [ ] olá mundo"
+    let st3 = src3.find("mundo") ?? 0u64
+    let r3 = applied_task_enter(src3, st3, src3.len())
+    assert(r3.2 && r3.0 == "- [ ] olá \n- [ ] " && r3.1 == r3.0.len())
+}
+
+test "enter on an empty task exits the checklist" {
+    for src in ["- [ ] ", "  - [x] ", "- [~]   "] {
+        let r = applied_task_enter(src, src.len(), src.len())
+        assert(r.2 && r.0 == "" && r.1 == 0u64)
+    }
+    let src = "before\n  - [ ] \nafter"
+    let at = src.find("\nafter") ?? 0u64
+    let r = applied_task_enter(src, at, at)
+    assert(r.2 && r.0 == "before\n\nafter" && r.1 == 7u64)
+    let src2 = "- [ ] \r\nnext"
+    let r2 = applied_task_enter(src2, 6u64, 6u64)
+    assert(r2.2 && r2.0 == "\r\nnext" && r2.1 == 0u64)
+}
+
+test "enter on a task handles crlf without duplicating the line break" {
+    let src = "- [x] ok\r\nnext"
+    let at = src.find("\r") ?? 0u64
+    let r = applied_task_enter(src, at, at)
+    assert(r.2 && r.0 == "- [x] ok\n- [ ] \r\nnext")
+    assert(r.1 == 15u64)
+}
+
+test "enter on non tasks fences markers and cross line selections is ignored" {
+    assert(applied_task_enter("- item", 6u64, 6u64).2 == false)
+    assert(applied_task_enter("- [ ]text", 8u64, 8u64).2 == false)
+    assert(applied_task_enter("-[ ] text", 9u64, 9u64).2 == false)
+    assert(applied_task_enter("1. [ ] text", 11u64, 11u64).2 == false)
+    assert(applied_task_enter("- [?] text", 10u64, 10u64).2 == false)
+    assert(applied_task_enter("plain", 5u64, 5u64).2 == false)
+    assert(applied_task_enter("```\n- [ ] code\n```", 14u64, 14u64).2 == false)
+    assert(applied_task_enter("~~~\n- [x] code\n~~~", 14u64, 14u64).2 == false)
+    assert(applied_task_enter("- [ ] foo", 2u64, 2u64).2 == false)
+    assert(applied_task_enter("- [ ] foo", 0u64, 5u64).2 == false)
+    assert(applied_task_enter("- [ ] a\n- [ ] b", 6u64, 10u64).2 == false)
+}
+
+test "task checkboxes render larger on inactive lines only" {
+    let src = "- [ ] open\n- [x] done\n- [~] active"
+    let inactive = preview(src)
+    let muted = c_rgb(2).with_alpha(0.55)
+    let sp1 = find_span(src, inactive.spans, "- [ ] ")
+    assert(sp1.font_size == 20.0 && sp1.color == .Some(muted))
+    assert(has_replacement(inactive, src, 0, 6, "☐ "))
+    let sp2 = find_span(src, inactive.spans, "- [x] ")
+    assert(sp2.font_size == 20.0 && sp2.color == .Some(c_rgb(12).to_rgba()))
+    assert(has_replacement(inactive, src, 11, 17, "☑ "))
+    let sp3 = find_span(src, inactive.spans, "- [~] ")
+    assert(sp3.font_size == 20.0 && sp3.color == .Some(muted))
+    assert(has_replacement(inactive, src, 22, 28, "☐ "))
+    let active = compute_live_decorations(src, 0u64, 0u64, test_colors())
+    let spa = find_span(src, active.spans, "- [ ] ")
+    assert(spa.font_size == 0.0 && spa.color == .Some(c_rgb(7).to_rgba()))
+    let i: u64 = 0
+    while i < active.replacements.len() {
+        assert(active.replacements[i].start >= 11u64)
+        i += 1
+    }
+}
+
+test "links are clickable only in parsed link ranges" {
+    let s = "🚀 [猫](https://example.org) `[inline](x)`\n```\n[fenced](y)\n```"
+    let range_start = s.find("[") ?? 0u64
+    let paren = s.find(")") ?? 0u64
+    let range_end = paren + 1u64
+    let byte: u64 = 0
+    while byte <= s.len() {
+        let got = link_at_byte(s, byte)
+        let expected = byte >= range_start && byte < range_end
+        if expected {
+            assert(got.is_some())
+            let url = match got { .Some(v) => v, .None => "" }
+            assert(url == "https://example.org")
+        } else {
+            assert(got.is_none())
+        }
+        byte += 1
+    }
+}
+
+test "heading sizes and reveal" {
+    let sizes = [26.0f64, 21.0f64, 18.0f64, 16.0f64, 15.0f64, 15.0f64]
+    let i: u64 = 0
+    while i < 6u64 {
+        let hashes = "#".repeat(i + 1u64)
+        let s = "${hashes} ação 🚀\r\n"
+        let d = preview(s)
+        assert(d.conceal.len() == 1u64)
+        assert(d.conceal[0].start == 0u64 && d.conceal[0].end == i + 2u64)
+        let h = find_span(s, d.spans, "ação 🚀")
+        assert(h.font_size == sizes[i] && h.bold && h.color == .Some(c_rgb(8).to_rgba()))
+        let active = compute_live_decorations(s, 0u64, 0u64, test_colors())
+        assert(active.conceal.is_empty())
+        let marker = s[0..i + 2u64]
+        let am = find_span(s, active.spans, marker)
+        assert(am.color == .Some(c_rgb(2).to_rgba()))
+        i += 1
+    }
+}
+
+test "inline styles and source delimiters" {
+    let s = "**a** __b__ *c* _d_ ~~ç~~ ``e`f`` [🚀](url)"
+    let d = preview(s)
+    let expected = ["**", "**", "__", "__", "*", "*", "_", "_", "~~", "~~", "``", "``", "[", "](url)"]
+    assert(d.conceal.len() == expected.len())
+    let i: u64 = 0
+    while i < d.conceal.len() {
+        let r = d.conceal[i]
+        assert(s[r.start..r.end] == expected[i])
+        i += 1
+    }
+    assert(find_span(s, d.spans, "a").bold)
+    assert(find_span(s, d.spans, "b").bold)
+    assert(find_span(s, d.spans, "c").italic)
+    assert(find_span(s, d.spans, "d").italic)
+    let at = s.find("ç") ?? 0u64
+    assert(d.strikes.len() == 1u64 && d.strikes[0].start == at && d.strikes[0].end == at + 2u64)
+    let code = find_span(s, d.spans, "e`f")
+    assert(code.mono && code.bg == .Some(c_rgb(10).to_rgba()) && code.bg_radius == 3.0)
+    let link = find_span(s, d.spans, "🚀")
+    assert(link.underline && link.color == .Some(c_rgb(12).to_rgba()))
+    let active = compute_live_decorations(s, 0u64, 0u64, test_colors())
+    assert(active.conceal.is_empty())
+    let ci: u64 = 0
+    while ci < d.conceal.len() {
+        let r = d.conceal[ci]
+        let frag = s[r.start..r.end]
+        let sp = find_span(s, active.spans, frag)
+        assert(sp.color == .Some(c_rgb(2).to_rgba()))
+        ci += 1
+    }
+}
+
+test "block markers preserve indentation and reveal" {
+    let muted = c_rgb(2).with_alpha(0.55)
+    let markers = ["- ", "* ", "+ ", "- [ ] ", "- [x] ", "- [X] ", "- [~] ", "> "]
+    let repls = ["• ", "• ", "• ", "☐ ", "☑ ", "☑ ", "☐ ", "│ "]
+    let colors = [7u8, 7u8, 7u8, 2u8, 12u8, 12u8, 2u8, 11u8]
+    let i: u64 = 0
+    while i < 8u64 {
+        let s = "  ${markers[i]}Olá"
+        let d = preview(s)
+        assert(d.replacements.len() == 1u64)
+        let r = d.replacements[0]
+        assert(r.start == 2u64 && r.end == 2u64 + markers[i].len() && r.text == repls[i])
+        let sp = find_span(s, d.spans, markers[i])
+        let want = if i == 7u64 { c_rgb(11).to_rgba() } else if i == 3u64 || i == 6u64 { muted } else { c_rgb(colors[i]).to_rgba() }
+        assert(sp.color == .Some(want))
+        let active = compute_live_decorations(s, 0u64, 0u64, test_colors())
+        assert(active.replacements.is_empty())
+        let asp = find_span(s, active.spans, markers[i])
+        let awant = if i == 7u64 { c_rgb(11).to_rgba() } else { c_rgb(7).to_rgba() }
+        assert(asp.color == .Some(awant))
+        i += 1
+    }
+    let s = "12. example"
+    assert(find_span(s, preview(s).spans, "12. ").color == .Some(c_rgb(7).to_rgba()))
+    for rule in ["---", "***", "___"] {
+        let p = preview(rule)
+        assert(p.replacements.len() == 1u64 && p.replacements[0].start == 0u64 && p.replacements[0].end == 3u64 && p.replacements[0].text == "────────────────")
+        let act = compute_live_decorations(rule, 0u64, 0u64, test_colors())
+        assert(find_span(rule, act.spans, rule).color == .Some(c_rgb(1).to_rgba()))
+    }
+}
+
+test "fences keep literal markdown and fill blank lines" {
+    for fence in ["```", "~~~"] {
+        let s = "${fence}rs\r\n\r\n- **🚀**\r\n${fence}"
+        let d = preview(s)
+        assert(d.line_fills.len() == 4u64)
+        let i: u64 = 0
+        while i < 4u64 {
+            assert(d.line_fills[i].line == i && d.line_fills[i].color == c_rgb(10).to_rgba())
+            i += 1
+        }
+        assert(d.conceal.is_empty() && d.replacements.is_empty())
+        assert(find_span(s, d.spans, fence).color == .Some(c_rgb(2).to_rgba()))
+        let body = find_span(s, d.spans, "- **🚀**")
+        assert(body.mono && body.color == .Some(c_rgb(9).to_rgba()))
+    }
+}
+
+test "selection reveals only selected lines" {
+    let s = "> **a**\r\n> **b**\r\n> **c**\r\n> **d**"
+    let d = compute_live_decorations(s, 1u64, 2u64, test_colors())
+    assert(d.line_fills.len() == 4u64)
+    let i: u64 = 0
+    while i < 4u64 {
+        assert(d.line_fills[i].line == i && d.line_fills[i].color == c_rgb(11).with_alpha(0.08))
+        i += 1
+    }
+    assert(d.replacements.len() == 2u64)
+    assert(d.replacements[0].start == 0u64 && d.replacements[0].end == 2u64 && d.replacements[0].text == "│ ")
+    assert(d.replacements[1].start == 27u64 && d.replacements[1].end == 29u64 && d.replacements[1].text == "│ ")
+    let expected = [2u64, 4u64, 5u64, 7u64, 29u64, 31u64, 32u64, 34u64]
+    assert(d.conceal.len() == 4u64)
+    i = 0
+    while i < 4u64 {
+        assert(d.conceal[i].start == expected[i * 2u64] && d.conceal[i].end == expected[i * 2u64 + 1u64])
+        i += 1
+    }
+}
+
+test "partial documents have valid disjoint ranges" {
+    let source = "\r\n> - [X] ***ação🚀***\r\n> ~~é~~ [ç](https://é)\n\n**ab\n🚀**\n\n---\n\n~~~rs\n🦀"
+    let full = preview("***x***")
+    let total: u64 = 0
+    let k: u64 = 0
+    while k < full.conceal.len() {
+        let r = full.conceal[k]
+        total += r.end - r.start
+        k += 1
+    }
+    assert(total == 6u64)
+    let end: u64 = 0
+    while end <= source.len() {
+        if source.is_char_boundary(end) {
+            let s = source[0..end]
+            let d = compute_live_decorations(s, 2u64, 3u64, test_colors())
+            let si: u64 = 0
+            while si < d.spans.len() {
+                let p = d.spans[si]
+                assert(p.end > p.start && p.end <= s.len() && s.is_char_boundary(p.start) && s.is_char_boundary(p.end))
+                si += 1
+            }
+            let ranges = Vec.new<marklight.domain.ByteRange>()
+            let ci: u64 = 0
+            while ci < d.conceal.len() {
+                ranges.push(d.conceal[ci])
+                ci += 1
+            }
+            ci = 0
+            while ci < d.replacements.len() {
+                let r = d.replacements[ci]
+                ranges.push(marklight.domain.ByteRange.new(r.start, r.end))
+                ci += 1
+            }
+            // sort by start
+            let ai: u64 = 1
+            while ai < ranges.len() {
+                let cur = ranges[ai]
+                let bi = ai
+                while bi > 0u64 {
+                    let prev = ranges[bi - 1u64]
+                    if cur.start >= prev.start { break }
+                    ranges[bi] = prev
+                    ranges[bi - 1u64] = cur
+                    bi -= 1
+                }
+                ai += 1
+            }
+            let prev_end: u64 = 0
+            let ri: u64 = 0
+            while ri < ranges.len() {
+                let r = ranges[ri]
+                assert(r.end > r.start && r.end <= s.len() && s.is_char_boundary(r.start) && s.is_char_boundary(r.end))
+                assert(prev_end <= r.start)
+                prev_end = r.end
+                let byte = r.start
+                while byte < r.end {
+                    let line: u64 = 0
+                    let b: u64 = 0
+                    while b < byte {
+                        if s.byte(b) == '\n' { line += 1 }
+                        b += 1
+                    }
+                    assert(line < 2u64 || line > 3u64)
+                    byte += 1
+                }
+                ri += 1
+            }
+        }
+        end += 1
+    }
+}
+
+test "raw highlights source without scaling headings" {
+    let s = "# Title\n\n> - **strong** _em_ `code` [link](url)\n\n```\nbody\n```"
+    let spans = compute_raw_spans(s, test_colors())
+    let i: u64 = 0
+    while i < spans.len() {
+        assert(spans[i].font_size == 0.0)
+        i += 1
+    }
+    assert(find_span(s, spans, "Title").color == .Some(c_rgb(8).to_rgba()))
+    assert(find_span(s, spans, "> ").color == .Some(c_rgb(11).to_rgba()))
+    assert(find_span(s, spans, "- ").color == .Some(c_rgb(7).to_rgba()))
+    assert(find_span(s, spans, "strong").color == .Some(c_rgb(4).to_rgba()))
+    assert(find_span(s, spans, "em").color == .Some(c_rgb(13).to_rgba()))
+    assert(find_span(s, spans, "code").color == .Some(c_rgb(9).to_rgba()))
+    assert(find_span(s, spans, "link").color == .Some(c_rgb(12).to_rgba()))
+    assert(find_span(s, spans, "](url)").color == .Some(c_rgb(2).to_rgba()))
+    assert(find_span(s, spans, "body").color == .Some(c_rgb(9).to_rgba()))
+}
+
+test "link display mapping matches conceal and replacement precedence" {
+    let source = "- [ ] task\r\n- [x] done\r\n\r\n> quote\r\n\r\n`code` [link](https://example.com/a)"
+    let live = compute_live_decorations(source, 18446744073709551615u64, 18446744073709551615u64, test_colors())
+    let link_start = source.find("[link]") ?? 0u64
+    let link_end = (source.find(")") ?? 0u64) + 1u64
+    let one = Vec.new<marklight.domain.LinkSpan>()
+    one.push(marklight.domain.LinkSpan.new(link_start, link_end, "https://example.com/a"))
+    let mapped = map_links_to_display(one, live.conceal.clone(), live.replacements.clone())
+    assert(mapped.len() == 1u64)
+    assert(mapped[0].start == mapped[0].start && mapped[0].end > mapped[0].start)
+    assert(mapped[0].url == "https://example.com/a")
+    // concealed heading link collapses entirely
+    let hsrc = "# Heading"
+    let hdeco = preview(hsrc)
+    let l2 = Vec.new<marklight.domain.LinkSpan>()
+    l2.push(marklight.domain.LinkSpan.new(0u64, 2u64, "u"))
+    let m2 = map_links_to_display(l2, hdeco.conceal.clone(), hdeco.replacements.clone())
+    assert(m2.len() == 0u64)
+    // replacement mapping: task marker 0..6 -> display 0..4
+    let l3 = Vec.new<marklight.domain.LinkSpan>()
+    l3.push(marklight.domain.LinkSpan.new(0u64, 6u64, "task:2"))
+    let m3 = map_links_to_display(l3, [], [marklight.domain.Replacement.new(0u64, 6u64, "☐ ", .None)])
+    assert(m3.len() == 1u64 && m3[0].start == 0u64 && m3[0].end == 4u64)
+}
+
+test "task marker parses indentation bullets and toggled state" {
+    let m = task_marker("  - [ ] action", 10u64)
+    assert(m.is_some())
+    let tm = match m { .Some(x) => x, .None => TaskMarker { checked: false, marker_offset: 0, marker_end: 0, bullet: 0, indent_end: 0 } }
+    assert(tm.checked == false)
+    assert(tm.indent_end == 12u64)
+    assert(tm.bullet == '-')
+    assert(tm.marker_offset == 14u64)
+    assert(tm.marker_end == 18u64)
+    assert(task_marker("- [?] no", 0u64).is_none())
+    assert(task_marker("-[ ] no", 0u64).is_none())
+    assert(task_marker("- [ ]text", 0u64).is_none())
+    assert(task_marker("plain", 0u64).is_none())
+    let checked = task_marker("*\t[x] ok", 0u64)
+    assert(checked.is_some())
+    let tc = match checked { .Some(x) => x, .None => TaskMarker { checked: false, marker_offset: 0, marker_end: 0, bullet: 0, indent_end: 0 } }
+    assert(tc.checked && tc.marker_offset == 2u64 && tc.marker_end == 6u64)
+}
+
+test "image sources lists destinations outside code and follows the fast path" {
+    let s = "![a](one.png) `![no](code.png)`\n```\n![no](fenced.png)\n```\n![b](<two words.png>) ![c][r]\n\n[r]: three.png"
+    let imgs = image_sources(s)
+    assert(imgs.len() == 3u64)
+    assert(imgs[0] == "one.png")
+    assert(imgs[1] == "two words.png")
+    assert(imgs[2] == "three.png")
+    assert(image_sources("plain **text**").len() == 0u64)
+}
+
+test "autolinks reference links tables and HTML blocks match pulldown offsets" {
+    let auto = "<https://x.y> <a@b.c>"
+    let da = preview(auto)
+    assert(da.links.len() == 2u64)
+    assert(auto[da.links[0].start..da.links[0].end] == "https://x.y")
+    assert(da.links[0].url == "https://x.y")
+    assert(auto[da.links[1].start..da.links[1].end] == "a@b.c")
+    assert(da.spans.is_empty())
+    let la = link_at_byte(auto, 3u64)
+    assert(la.is_some())
+    let url = match la { .Some(v) => v, .None => "" }
+    assert(url == "https://x.y")
+    let l0 = link_at_byte(auto, 0u64)
+    assert(l0.is_some())
+    let u0 = match l0 { .Some(v) => v, .None => "" }
+    assert(u0 == "https://x.y")
+    assert(link_at_byte(auto, (auto.find(">") ?? 0u64) + 1u64).is_none())
+
+    let refs = "[a][r] [r] [missing]\n\n[r]: /dest"
+    let dr = preview(refs)
+    assert(dr.links.len() == 2u64)
+    assert(refs[dr.links[0].start..dr.links[0].end] == "a")
+    assert(dr.links[0].url == "/dest")
+    assert(refs[dr.links[1].start..dr.links[1].end] == "r")
+    assert(dr.spans.is_empty() && dr.conceal.is_empty())
+
+    let table = "| a | b |\n|---|---|\n| *x | y* |\n| [l](u) | `c` |"
+    let dt = preview(table)
+    assert(dt.conceal.len() == 4u64) // link and code delimiters only; emphasis cannot cross cells
+    assert(dt.links.len() == 1u64 && dt.links[0].url == "u")
+    let cell = table.find("[l]") ?? 0u64
+    let lt = link_at_byte(table, cell)
+    assert(lt.is_some())
+    let u = match lt { .Some(v) => v, .None => "" }
+    assert(u == "u")
+
+    let html = "<div>\n**not bold**\n</div>\n\npara **bold**"
+    let dh = preview(html)
+    assert(dh.spans.len() == 1u64 && dh.conceal.len() == 2u64) // only the final paragraph is parsed
+    let bold_at = html.find("**bold**") ?? 0u64
+    assert(find_span(html, dh.spans, "bold").start == bold_at + 2u64)
+}

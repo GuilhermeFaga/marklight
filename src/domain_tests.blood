@@ -1,0 +1,866 @@
+/// Unit tests for `marklight.domain`: pure data, config helpers, `TextBuffer`,
+/// `TabState` invariants and shared state helpers.
+namespace marklight.domain
+
+test "constants match the Rust domain contract" {
+    assert DEFAULT_BASE_DIR == "~/Documents/Marklight"
+    assert DEFAULT_THEME_ID == "catppuccin-mocha"
+    assert OMARCHY_THEME_ID == "omarchy"
+    assert AUTOSAVE_DEBOUNCE_SECS == 0.5
+    assert TASK_CHECKBOX_SIZE == 20.0
+}
+
+test "ViewMode cycles in Raw, Preview, Read order and round-trips through config" {
+    let all = ViewMode.all()
+    assert all[0] == .Raw
+    assert all[1] == .Preview
+    assert all[2] == .Read
+
+    assert ViewMode.Raw.next() == .Preview
+    assert ViewMode.Preview.next() == .Read
+    assert ViewMode.Read.next() == .Raw
+    assert ViewMode.Raw.prev() == .Read
+    assert ViewMode.Preview.prev() == .Raw
+    assert ViewMode.default() == .Preview
+
+    assert ViewMode.Raw.label() == "Raw"
+    assert ViewMode.Preview.label() == "Preview"
+    assert ViewMode.Read.label() == "Read"
+    assert ViewMode.Raw.to_config_str() == "raw"
+    assert ViewMode.Preview.to_config_str() == "preview"
+    assert ViewMode.Read.to_config_str() == "read"
+
+    assert ViewMode.from_str("raw") == .Some(.Raw)
+    assert ViewMode.from_str("preview") == .Some(.Preview)
+    assert ViewMode.from_str("read") == .Some(.Read)
+    assert ViewMode.from_str("  Preview \n") == .Some(.Preview)
+    assert ViewMode.from_str("READ") == .Some(.Read)
+    assert ViewMode.from_str("previewx").is_none()
+    assert ViewMode.from_str("").is_none()
+    assert ViewMode.from_str("edit").is_none()
+}
+
+test "Rgb and Rgba helpers cover alpha rounding and opaque round-trips" {
+    let c = rgb(30, 64, 200)
+    assert c.r == 30
+    assert c.g == 64
+    assert c.b == 200
+
+    let opaque = c.to_rgba()
+    assert opaque == rgba(30, 64, 200, 255)
+    assert opaque.to_rgb() == c
+
+    assert alpha_byte(0.0) == 0
+    assert alpha_byte(1.0) == 255
+    assert alpha_byte(0.5) == 128
+    assert alpha_byte(0.55) == 140
+    assert alpha_byte(-1.0) == 0
+    assert alpha_byte(2.0) == 255
+
+    let faded = c.with_alpha(0.55)
+    assert faded == rgba(30, 64, 200, 140)
+    let twice = faded.with_alpha(1.0)
+    assert twice == rgba(30, 64, 200, 255)
+    assert twice == c.to_rgba()
+}
+
+test "ThemeDefinition, ThemeColors, KitMetrics and Omarchy data hold their contracts" {
+    let palette = [rgb(0, 0, 0), rgb(1, 1, 1), rgb(2, 2, 2), rgb(3, 3, 3),
+        rgb(4, 4, 4), rgb(5, 5, 5), rgb(6, 6, 6), rgb(7, 7, 7),
+        rgb(8, 8, 8), rgb(9, 9, 9), rgb(10, 10, 10), rgb(11, 11, 11),
+        rgb(12, 12, 12), rgb(13, 13, 13), rgb(14, 14, 14), rgb(15, 15, 15)]
+    let t = ThemeDefinition.new("id", "Name", "Author", palette)
+    assert t.id == "id"
+    assert t.name == "Name"
+    assert t.author == "Author"
+    assert t.palette[0] == rgb(0, 0, 0)
+    assert t.palette[13] == rgb(13, 13, 13)
+    assert t.palette[15] == rgb(15, 15, 15)
+
+    let blank = ThemeDefinition.default()
+    assert blank.id == ""
+    assert blank.palette[0] == rgb(0, 0, 0)
+
+    let colors = ThemeColors.default()
+    assert colors.is_dark
+    assert colors.editor_bg == rgb(0, 0, 0)
+    assert colors.sidebar_bg == rgb(0, 0, 0)
+    assert colors.tab_bar_bg == rgb(0, 0, 0)
+    assert colors.active_tab_bg == rgb(0, 0, 0)
+    assert colors.hover_bg == rgb(0, 0, 0)
+    assert colors.selection_bg == rgb(0, 0, 0)
+    assert colors.border == rgb(0, 0, 0)
+    assert colors.border_strong == rgb(0, 0, 0)
+    assert colors.text_muted == rgb(0, 0, 0)
+    assert colors.text_primary == rgb(0, 0, 0)
+    assert colors.text_strong == rgb(0, 0, 0)
+    assert colors.text_high == rgb(0, 0, 0)
+    assert colors.danger == rgb(0, 0, 0)
+    assert colors.list_marker == rgb(0, 0, 0)
+    assert colors.heading == rgb(0, 0, 0)
+    assert colors.code_fg == rgb(0, 0, 0)
+    assert colors.code_bg == rgb(0, 0, 0)
+    assert colors.quote_rule == rgb(0, 0, 0)
+    assert colors.accent == rgb(0, 0, 0)
+    assert colors.italic_accent == rgb(0, 0, 0)
+    assert colors.archived_badge == rgb(0, 0, 0)
+    assert colors.strike == rgb(0, 0, 0)
+
+    let style = OmarchyStyle.default()
+    assert style.rounding == 0.0
+    assert style.window_border_width == 2.0
+    assert style.control_border_width == 1.0
+    assert style.border_width() == 1.0
+    assert style.popup_border_width == 2.0
+    assert style.active_border.is_none()
+    assert style.border_override.is_none()
+    assert style.border_strong_override.is_none()
+    assert style.hover_bg_override.is_none()
+    assert style.active_tab_bg_override.is_none()
+    assert style.strike_override.is_none()
+
+    let custom = OmarchyStyle {
+        rounding: 6.0,
+        window_border_width: 3.0,
+        control_border_width: 2.0,
+        popup_border_width: 4.0,
+        active_border: .Some(rgb(1, 2, 3)),
+        border_override: .Some(rgb(4, 5, 6)),
+        border_strong_override: .Some(rgb(7, 8, 9)),
+        hover_bg_override: .Some(rgb(10, 11, 12)),
+        active_tab_bg_override: .Some(rgb(13, 14, 15)),
+        strike_override: .Some(rgb(16, 17, 18)),
+    }
+    assert custom.rounding == 6.0
+    assert custom.active_border == .Some(rgb(1, 2, 3))
+    assert custom.strike_override == .Some(rgb(16, 17, 18))
+
+    assert OmarchyLayout.Quattro.label() == "quattro"
+    assert OmarchyLayout.Classic.label() == "classic"
+
+    let paths = OmarchyPaths.new("/cfg", "/state", "/opt/omarchy")
+    assert paths.config_home == "/cfg"
+    assert paths.state_home == "/state"
+    assert paths.install_root == "/opt/omarchy"
+    assert paths.current_theme_dir() == "/state/omarchy/current/theme"
+    assert paths.classic_theme_dir() == "/cfg/omarchy/current/theme"
+
+    let snapshot = OmarchySnapshot.new("tokyo-night", .Quattro, t, custom)
+    assert snapshot.name == "tokyo-night"
+    assert snapshot.layout == .Quattro
+    assert snapshot.definition.id == "id"
+    assert snapshot.style.rounding == 6.0
+    assert snapshot.theme_id() == "id"
+
+    let metrics = KitMetrics.default()
+    assert metrics.xs == 2.0
+    assert metrics.sm == 4.0
+    assert metrics.md == 6.0
+    assert metrics.lg == 8.0
+    assert metrics.xl == 10.0
+    assert metrics.checkbox_size == 20.0
+    assert metrics.checkbox_border_width == 1.0
+    assert metrics.control_border_width == 1.0
+    assert metrics.popup_border_width == 2.0
+    assert metrics.divider_width == 1.0
+
+    let square = KitMetrics.square()
+    assert square.xs == 0.0 && square.sm == 0.0 && square.md == 0.0 && square.lg == 0.0 && square.xl == 0.0
+    assert square.checkbox_size == TASK_CHECKBOX_SIZE
+
+    let scaled = KitMetrics.default().scaled(1.5)
+    assert scaled.xs == 3.0
+    assert scaled.sm == 6.0
+    assert scaled.md == 9.0
+    assert scaled.lg == 12.0
+    assert scaled.xl == 15.0
+    assert scaled.checkbox_size == 20.0
+    assert KitMetrics.default().scaled(-2.0).sm == 0.0
+    assert KitMetrics.default().scaled(99.0).sm == 8.0
+}
+
+test "ByteRange and decoration data helpers" {
+    let r = ByteRange.new(4, 9)
+    assert r.start == 4 && r.end == 9
+    assert r.len() == 5
+    assert !r.is_empty()
+    assert ByteRange.new(7, 7).is_empty()
+    assert ByteRange.new(9, 4).is_empty()
+    assert ByteRange.new(9, 4).len() == 0
+    assert r.contains(4)
+    assert r.contains(8)
+    assert !r.contains(9)
+    assert !r.contains(3)
+    assert r.overlaps(ByteRange.new(8, 12))
+    assert !r.overlaps(ByteRange.new(9, 12))
+    assert !r.overlaps(ByteRange.new(0, 4))
+
+    let span = StyleSpan.new(1, 2)
+    assert span.start == 1 && span.end == 2
+    assert span.color.is_none() && span.bg.is_none()
+    assert !span.bold && !span.italic && !span.underline && !span.mono
+    assert span.font_size == 0.0 && span.bg_radius == 0.0
+
+    let styled = StyleSpan { start: 0, end: 3, color: .Some(rgba(1, 2, 3, 128)), bold: true }
+    assert styled.color == .Some(rgba(1, 2, 3, 128))
+    assert styled.bold
+
+    let replacement = Replacement.new(2, 5, "• ", .Some(rgba(9, 9, 9, 255)))
+    assert replacement.start == 2 && replacement.end == 5
+    assert replacement.text == "• "
+    assert replacement.color == .Some(rgba(9, 9, 9, 255))
+
+    let fill = LineFill.new(3, rgba(1, 1, 1, 40))
+    assert fill.line == 3 && fill.color == rgba(1, 1, 1, 40)
+
+    let link = LinkSpan.new(0, 4, "https://example.com")
+    assert link.url == "https://example.com"
+
+    let image = ImageEmbed.new(7, 1, 10, "alt text", "pic.png")
+    assert image.line_end == 7 && image.start == 1 && image.end == 10
+    assert image.alt == "alt text" && image.src == "pic.png"
+
+    let empty = LiveDecorations.empty()
+    assert empty.is_empty()
+    assert LiveDecorations.new().is_empty()
+    let full = LiveDecorations.empty()
+    full.links.push(link)
+    assert !full.is_empty()
+    let only_spans = LiveDecorations.empty()
+    only_spans.spans.push(span)
+    assert !only_spans.is_empty()
+    let only_images = LiveDecorations.empty()
+    only_images.images.push(image)
+    assert !only_images.is_empty()
+    let only_fills = LiveDecorations.empty()
+    only_fills.line_fills.push(fill)
+    assert !only_fills.is_empty()
+    let only_replacements = LiveDecorations.empty()
+    only_replacements.replacements.push(replacement)
+    assert !only_replacements.is_empty()
+    let only_strikes = LiveDecorations.empty()
+    only_strikes.strikes.push(r)
+    assert !only_strikes.is_empty()
+    let only_conceal = LiveDecorations.empty()
+    only_conceal.conceal.push(r)
+    assert !only_conceal.is_empty()
+}
+
+test "AppConfig follows_omarchy honours explicit values and the legacy default rule" {
+    let default = default_config()
+    assert default.base_dir == "~/Documents/Marklight"
+    assert default.theme == "catppuccin-mocha"
+    assert default.follow_omarchy == .Some(true)
+    assert !default.sidebar_collapsed
+    assert default.default_mode == .Preview
+    assert default.open_tabs.is_empty()
+    assert default.active_tab.is_none()
+    assert default.archived_files.is_empty()
+    assert default.follows_omarchy()
+    assert AppConfig.default().follows_omarchy()
+
+    let explicit_false = AppConfig { follow_omarchy: .Some(false) }
+    assert !explicit_false.follows_omarchy()
+
+    let explicit_true_other = AppConfig { theme: "nord", follow_omarchy: .Some(true) }
+    assert explicit_true_other.follows_omarchy()
+
+    let legacy_default_theme = AppConfig { follow_omarchy: .None }
+    assert legacy_default_theme.follows_omarchy()
+
+    let legacy_other_theme = AppConfig { theme: "nord", follow_omarchy: .None }
+    assert !legacy_other_theme.follows_omarchy()
+
+    let legacy_omarchy_theme = AppConfig { theme: "omarchy", follow_omarchy: .None }
+    assert !legacy_omarchy_theme.follows_omarchy()
+}
+
+test "AppConfig archived set stays sorted, deduplicated and removable" {
+    let config = default_config()
+    assert !config.is_archived("/b.md")
+    assert config.add_archived("/b.md")
+    assert config.add_archived("/a.md")
+    assert config.add_archived("/d.md")
+    assert config.add_archived("/c.md")
+    assert !config.add_archived("/a.md")
+    assert config.add_archived("/b.md") == false
+
+    assert config.archived_files.len() == 4
+    assert config.archived_files[0] == "/a.md"
+    assert config.archived_files[1] == "/b.md"
+    assert config.archived_files[2] == "/c.md"
+    assert config.archived_files[3] == "/d.md"
+    assert config.is_archived("/c.md")
+    assert !config.is_archived("/z.md")
+
+    assert !config.remove_archived("/z.md")
+    assert config.remove_archived("/b.md")
+    assert !config.is_archived("/b.md")
+    assert config.archived_files.len() == 3
+    assert config.archived_files[0] == "/a.md"
+    assert config.archived_files[1] == "/c.md"
+    assert config.archived_files[2] == "/d.md"
+    assert config.remove_archived("/a.md")
+    assert config.remove_archived("/d.md")
+    assert config.archived_files.len() == 1
+    assert config.archived_files[0] == "/c.md"
+    assert config.remove_archived("/c.md")
+    assert config.archived_files.is_empty()
+    assert !config.remove_archived("/c.md")
+}
+
+test "display_title strips one trailing .md case-insensitively only when len > 3" {
+    assert display_title("note.md") == "note"
+    assert strip_md_extension("note.md") == "note"
+    assert display_title("note.MD") == "note"
+    assert display_title("note.Md") == "note"
+    assert display_title("note.mD") == "note"
+    assert display_title("a.md") == "a"
+    assert display_title("note.md.md") == "note.md"
+    assert display_title("note.markdown") == "note.markdown"
+    assert display_title("notes") == "notes"
+    assert display_title(".md") == ".md"
+    assert display_title("md") == "md"
+    assert display_title("") == ""
+    assert display_title("日本.md") == "日本"
+    assert display_title("日本") == "日本"
+
+    let entry = NoteEntry.new("refs/Notes.MD", 123, 456, true)
+    assert entry.id == "refs/Notes.MD"
+    assert entry.modified_secs == 123
+    assert entry.modified_nanos == 456
+    assert entry.archived
+    assert entry.display_title() == "refs/Notes"
+}
+
+test "is_blank_content treats only whitespace as blank" {
+    assert is_blank_content("")
+    assert is_blank_content(" ")
+    assert is_blank_content("   \n\t\r\n  ")
+    assert !is_blank_content("x")
+    assert !is_blank_content(" x ")
+    assert !is_blank_content("\n- item\n")
+}
+
+test "DiskStamp preserves fields and compares structurally" {
+    let stamp = DiskStamp.new(1_700_000_000, 123_456_789, 42)
+    assert stamp.modified_secs == 1_700_000_000
+    assert stamp.modified_nanos == 123_456_789
+    assert stamp.len == 42
+    assert stamp == DiskStamp.new(1_700_000_000, 123_456_789, 42)
+    assert stamp != DiskStamp.new(1_700_000_001, 123_456_789, 42)
+}
+
+test "TextBuffer inserts, replaces and clamps indices" {
+    let buf = TextBuffer.new("hello world")
+    assert buf.text == "hello world"
+    assert buf.cursor_start == 0 && buf.cursor_end == 0
+    assert !buf.has_history()
+
+    buf.replace_range(6, 11, "blood")
+    assert buf.text == "hello blood"
+    assert buf.cursor_start == 11 && buf.cursor_end == 11
+    assert buf.has_history()
+
+    buf.replace_range(0, 0, ">> ")
+    assert buf.text == ">> hello blood"
+    assert buf.cursor_start == 3 && buf.cursor_end == 3
+
+    buf.replace_range(3, 9, "")
+    assert buf.text == ">> blood"
+    assert buf.cursor_start == 3 && buf.cursor_end == 3
+
+    // Out-of-range offsets clamp: append at the end.
+    buf.replace_range(99, 200, "!")
+    assert buf.text == ">> blood!"
+    assert buf.cursor_start == 9 && buf.cursor_end == 9
+
+    // Inverted range acts as an insertion at `start`.
+    buf.replace_range(2, 0, "X")
+    assert buf.text == ">>X blood!"
+    assert buf.cursor_start == 3 && buf.cursor_end == 3
+    assert buf.undo_stack.len() == 5
+}
+
+test "TextBuffer undo and redo walk full text snapshots and clear redo on new edits" {
+    let buf = TextBuffer.new("one")
+    assert !buf.undo()
+    assert !buf.redo()
+
+    buf.replace_range(3, 3, " two")
+    buf.replace_range(7, 7, " three")
+    assert buf.text == "one two three"
+    assert buf.undo_stack.len() == 2
+    assert buf.redo_stack.is_empty()
+
+    assert buf.undo()
+    assert buf.text == "one two"
+    assert buf.cursor_start == 7 && buf.cursor_end == 7
+    assert buf.has_history()
+    assert buf.redo_stack.len() == 1
+
+    assert buf.undo()
+    assert buf.text == "one"
+    assert buf.undo_stack.is_empty()
+    assert buf.redo_stack.len() == 2
+    assert buf.has_history()
+    assert !buf.undo()
+
+    assert buf.redo()
+    assert buf.text == "one two"
+    assert buf.redo_stack.len() == 1
+    assert buf.undo_stack.len() == 1
+
+    // A fresh edit after undo discards the pending redo branch.
+    buf.replace_range(7, 7, "!")
+    assert buf.text == "one two!"
+    assert buf.redo_stack.is_empty()
+    assert !buf.redo()
+    assert buf.has_history()
+
+    // Undo all the way back to the original, then redo everything.
+    assert buf.undo()
+    assert buf.text == "one two"
+    assert buf.undo_stack.len() == 1
+    assert buf.redo_stack.len() == 1
+    assert buf.undo()
+    assert buf.text == "one"
+    assert buf.undo_stack.is_empty()
+    assert buf.redo_stack.len() == 2
+    assert !buf.undo()
+    assert buf.redo()
+    assert buf.text == "one two"
+    assert buf.redo()
+    assert buf.text == "one two!"
+    assert buf.redo_stack.is_empty()
+    assert buf.undo_stack.len() == 2
+    assert !buf.redo()
+    assert buf.undo()
+    assert buf.text == "one two"
+    assert buf.undo()
+    assert buf.text == "one"
+}
+
+test "TextBuffer set_text resets content, caret and history" {
+    let buf = TextBuffer.new("draft")
+    buf.replace_range(5, 5, "!")
+    buf.set_selection(1, 4)
+    assert buf.has_history()
+
+    buf.set_text("loaded note")
+    assert buf.text == "loaded note"
+    assert buf.cursor_start == 0 && buf.cursor_end == 0
+    assert buf.undo_stack.is_empty() && buf.redo_stack.is_empty()
+    assert !buf.has_history()
+    assert !buf.undo()
+    assert !buf.redo()
+}
+
+test "TextBuffer selections, active lines and UTF-8 boundaries" {
+    let buf = TextBuffer.new("alpha\nbeta\ngamma")
+    assert buf.selection_range() == ByteRange.new(0, 0)
+    assert buf.active_lines() == ByteRange.new(0, 0)
+
+    buf.set_selection(11, 6)
+    assert buf.cursor_start == 11 && buf.cursor_end == 6
+    assert buf.selection_range() == ByteRange.new(6, 11)
+    assert buf.line_of_byte(6) == 1
+    assert buf.line_of_byte(11) == 2
+    assert buf.active_lines() == ByteRange.new(1, 2)
+
+    buf.set_selection(12, 12)
+    assert buf.active_lines() == ByteRange.new(2, 2)
+
+    // Caret at the newline byte belongs to the line it terminates.
+    buf.set_selection(5, 5)
+    assert buf.line_of_byte(5) == 0
+    assert buf.active_lines() == ByteRange.new(0, 0)
+
+    // Trailing newline creates an empty final line.
+    let trailing = TextBuffer.new("a\n")
+    trailing.set_selection(2, 2)
+    assert trailing.active_lines() == ByteRange.new(1, 1)
+
+    // Out-of-range selection clamps to the end.
+    buf.set_selection(4, 999)
+    assert buf.cursor_start == 4 && buf.cursor_end == 16
+
+    // UTF-8: "héllo 🌍" has 6 chars but 11 bytes; é is bytes 1..3, 🌍 is 7..11.
+    let utf = TextBuffer.new("héllo 🌍")
+    assert utf.text.len() == 11
+    assert utf.line_of_byte(11) == 0
+    assert TextBuffer.clamp_pos(utf.text, 2) == 1
+    assert TextBuffer.clamp_pos(utf.text, 8) == 7
+    assert TextBuffer.clamp_pos(utf.text, 99) == 11
+
+    utf.set_selection(2, 999)
+    assert utf.cursor_start == 1
+    assert utf.cursor_end == 11
+    utf.set_selection(0, 0)
+
+    // Replacing the accented é by byte range keeps valid UTF-8.
+    utf.replace_range(1, 3, "e")
+    assert utf.text == "hello 🌍"
+    assert utf.text.len() == 10
+    assert utf.cursor_start == 2 && utf.cursor_end == 2
+
+    // Replacing the emoji (bytes 6..10 now) works and survives a round trip.
+    utf.replace_range(6, 10, "world")
+    assert utf.text == "hello world"
+    assert utf.cursor_start == 11
+    assert utf.undo()
+    assert utf.text == "hello 🌍"
+    assert utf.redo()
+    assert utf.text == "hello world"
+
+    // Mid-codepoint boundaries clamp down instead of trapping.
+    let mid = TextBuffer.new("é")
+    mid.set_selection(1, 1)
+    assert mid.cursor_start == 0 && mid.cursor_end == 0
+    mid.replace_range(1, 2, "e")
+    assert mid.text == "e"
+    assert mid.cursor_start == 1
+    assert mid.text.is_char_boundary(mid.cursor_start)
+}
+
+test "TabState loaded tab invariants" {
+    let stamp = DiskStamp.new(10, 20, 5)
+    let tab = TabState.new("note.md", "hello", .Preview, stamp, false)
+    assert tab.id == "note.md"
+    assert tab.mode == .Preview
+    assert !tab.archived
+    assert tab.is_loaded()
+    assert !tab.is_draft()
+    assert tab.disk_stamp() == .Some(stamp)
+    assert tab.buffer.text == "hello"
+    assert tab.is_blank() == false
+    assert tab.persists_in_session()
+    assert !tab.is_dirty()
+    assert tab.revision == 0 && tab.saved_revision == 0
+    assert tab.dirty_since.is_none()
+    assert tab.display_title() == "note"
+    assert tab.active_lines() == ByteRange.new(0, 0)
+
+    let blank = TabState.new("blank.md", "  \n\t ", .Raw, stamp, false)
+    assert blank.is_loaded()
+    assert blank.is_blank()
+    assert !blank.persists_in_session()
+    assert blank.mode == .Raw
+}
+
+test "TabState archived tabs are forced to Read and never become dirty" {
+    let stamp = DiskStamp.new(1, 2, 3)
+    let tab = TabState.new("old.md", "text", .Preview, stamp, true)
+    assert tab.archived
+    assert tab.mode == .Read
+    assert tab.is_loaded()
+    assert tab.persists_in_session()
+
+    let archived = tab.clone()
+    assert !archived.mark_edited(5.0)
+    assert archived.revision == 0
+    assert archived.saved_revision == 0
+    assert archived.dirty_since.is_none()
+    assert !archived.is_dirty()
+
+    let unloaded = TabState.unloaded("old2.md", .Raw, stamp, true)
+    assert unloaded.archived
+    assert unloaded.mode == .Read
+    assert !unloaded.is_loaded()
+
+    let draft = TabState.draft("draft.md", .Raw)
+    assert !draft.archived
+    assert draft.mode == .Raw
+}
+
+test "TabState drafts are transient until saved non-blank" {
+    let draft = TabState.draft("Untitled.md", .Preview)
+    assert draft.is_draft()
+    assert draft.is_loaded()
+    assert draft.disk_stamp().is_none()
+    assert draft.is_blank()
+    assert !draft.persists_in_session()
+    assert !draft.is_dirty()
+
+    assert draft.mark_edited(1.0)
+    assert draft.revision == 1
+    assert draft.saved_revision == 0
+    assert draft.dirty_since == .Some(1.0)
+    assert draft.is_dirty()
+
+    // A blank draft still has no disk identity.
+    assert !draft.persists_in_session()
+
+    draft.buffer.replace_range(0, 0, "body")
+    assert !draft.is_blank()
+    assert !draft.persists_in_session()
+
+    // Unload is a no-op for drafts.
+    draft.unload()
+    assert draft.is_draft()
+    assert draft.buffer.text == "body"
+
+    assert draft.mark_edited(2.5)
+    assert draft.revision == 2
+    assert draft.dirty_since == .Some(2.5)
+
+    let stamp = DiskStamp.new(100, 7, 4)
+    draft.mark_saved(stamp)
+    assert draft.is_loaded()
+    assert !draft.is_draft()
+    assert !draft.is_dirty()
+    assert draft.saved_revision == 2
+    assert draft.dirty_since.is_none()
+    assert draft.disk_stamp() == .Some(stamp)
+    assert draft.persists_in_session()
+    assert draft.display_title() == "Untitled"
+}
+
+test "TabState loaded tabs unload only when non-blank and keep their fingerprint" {
+    let stamp = DiskStamp.new(50, 0, 7)
+    let tab = TabState.new("big.md", "line one\nline two", .Read, stamp, false)
+    assert tab.is_loaded()
+    assert tab.active_lines() == ByteRange.new(0, 0)
+
+    tab.mark_edited(3.0)
+    assert tab.is_dirty()
+    tab.unload()
+    assert !tab.is_loaded()
+    assert !tab.is_draft()
+    assert tab.buffer.text == ""
+    assert tab.disk_stamp() == .Some(stamp)
+    // Unloaded tabs count as non-blank and keep their session identity.
+    assert tab.is_blank() == false
+    assert tab.persists_in_session()
+    // Unloaded tabs are not editable in place; their mode is preserved.
+    assert tab.mode == .Read
+
+    // Unloading again is idempotent.
+    let before = tab.disk_stamp()
+    tab.unload()
+    assert !tab.is_loaded()
+    assert tab.disk_stamp() == before
+
+    // Load content back and verify revision bookkeeping is untouched by loading.
+    let reloaded_stamp = DiskStamp.new(51, 2, 9)
+    tab.load_content("fresh content", reloaded_stamp)
+    assert tab.is_loaded()
+    assert tab.buffer.text == "fresh content"
+    assert tab.disk_stamp() == .Some(reloaded_stamp)
+    assert tab.is_dirty()
+    tab.mark_saved(reloaded_stamp)
+    assert !tab.is_dirty()
+    assert tab.dirty_since.is_none()
+    assert tab.disk_stamp() == .Some(reloaded_stamp)
+
+    // A blank loaded tab refuses to unload.
+    let blank = TabState.new("blank.md", " \n ", .Preview, stamp, false)
+    blank.unload()
+    assert blank.is_loaded()
+    assert blank.backing == .Loaded { stamp: stamp }
+    assert blank.is_blank()
+
+    // Drafts ignore unload entirely.
+    let draft = TabState.draft("d.md", .Preview)
+    draft.buffer.replace_range(0, 0, "x")
+    draft.unload()
+    assert draft.is_draft()
+    assert draft.buffer.text == "x"
+}
+
+test "TabState unloaded constructor keeps identity and resolves on load" {
+    let stamp = DiskStamp.new(9, 9, 9)
+    let tab = TabState.unloaded("remote.md", .Preview, stamp, false)
+    assert !tab.is_loaded()
+    assert !tab.is_draft()
+    assert tab.mode == .Preview
+    assert tab.disk_stamp() == .Some(stamp)
+    assert tab.buffer.text == ""
+    assert !tab.is_dirty()
+    assert tab.persists_in_session()
+    assert tab.display_title() == "remote"
+
+    tab.load_content("hello\nworld", stamp)
+    assert tab.is_loaded()
+    assert tab.buffer.text == "hello\nworld"
+    assert tab.is_blank() == false
+    assert tab.persists_in_session()
+    assert tab.active_lines() == ByteRange.new(0, 0)
+
+    let whitespace = TabState.unloaded("w.md", .Preview, stamp, false)
+    whitespace.load_content("  ", stamp)
+    assert whitespace.is_loaded()
+    assert whitespace.is_blank()
+    assert !whitespace.persists_in_session()
+}
+
+test "Status messages, kinds and overlays" {
+    let info = StatusMessage.info("Saved", 13.5)
+    assert info.kind == .Info
+    assert info.text == "Saved"
+    assert info.expires_at == .Some(13.5)
+    assert !info.is_expired(13.4)
+    assert info.is_expired(13.5)
+    assert info.is_expired(20.0)
+
+    let error = StatusMessage.error("boom")
+    assert error.kind == .Error
+    assert error.expires_at.is_none()
+    assert !error.is_expired(1_000_000.0)
+
+    let theme_error = StatusMessage.theme_error("bad theme")
+    assert theme_error.kind == .ThemeError
+    assert theme_error.expires_at.is_none()
+    assert !theme_error.is_expired(1_000_000.0)
+
+    let manual = StatusMessage.new(.Info, "hi", .None)
+    assert manual.kind == .Info && manual.text == "hi" && manual.expires_at.is_none()
+
+    assert StatusKind.Info.label() == "Info"
+    assert StatusKind.Error.label() == "Error"
+    assert StatusKind.ThemeError.label() == "Theme error"
+
+    assert Overlay.default() == .None
+    assert !Overlay.None.is_open()
+    assert Overlay.Settings.is_open()
+    assert Overlay.Rename.is_open()
+}
+
+test "Command covers every app action" {
+    let commands: Vec<Command> = [
+        .ToggleSidebar,
+        .SetSidebarFilter(.Archived),
+        .OpenNote("a.md"),
+        .NewNote,
+        .SelectTab("a.md"),
+        .SelectTabIndex(2),
+        .NextTab,
+        .PrevTab,
+        .CloseTab("a.md"),
+        .CloseActiveTab,
+        .SetMode(.Raw),
+        .CycleMode,
+        .ArchiveNote("a.md"),
+        .RestoreNote("a.md"),
+        .ToggleArchiveActive,
+        .StartRename("a.md"),
+        .StartRenameActive,
+        .CommitRename,
+        .CancelOverlay,
+        .SaveActiveNow,
+        .MarkActiveEdited,
+        .ToggleTaskCheckbox { marker_offset: 2, checked: true },
+        .OpenLink("https://example.com"),
+        .PasteImage { png: [1u8, 2u8, 3u8] },
+        .PasteFiles(["/tmp/a.png", "/tmp/b.txt"]),
+        .OpenSettings,
+        .ToggleSettings,
+        .SelectTheme("nord"),
+        .SetDefaultMode(.Read),
+        .ApplyBaseDir("~/Notes"),
+        .ApplyBaseDirFromInput,
+        .PickBaseDirNative,
+        .ReloadNotes,
+        .ReloadThemes,
+        .DismissStatus,
+    ]
+    assert commands.len() == 35
+
+    assert match commands[0] { .ToggleSidebar => true, _ => false }
+    assert match commands[1] { .SetSidebarFilter(.Archived) => true, _ => false }
+    assert match commands[10] { .SetMode(.Raw) => true, _ => false }
+    assert match commands[21] {
+        .ToggleTaskCheckbox { marker_offset, checked } => marker_offset == 2 && checked,
+        _ => false,
+    }
+    assert match commands[23] {
+        .PasteImage { png } => png.len() == 3,
+        _ => false,
+    }
+    assert match commands[24] {
+        .PasteFiles(paths) => paths.len() == 2 && paths[0] == "/tmp/a.png",
+        _ => false,
+    }
+    assert match commands[29] {
+        .ApplyBaseDir(path) => path == "~/Notes",
+        _ => false,
+    }
+}
+
+test "AppState defaults and lookup helpers" {
+    let empty = AppState.new()
+    assert empty.config.theme == DEFAULT_THEME_ID
+    assert empty.config_path == ""
+    assert empty.themes_dir == ""
+    assert empty.base_dir_resolved == ""
+    assert empty.notes.is_empty()
+    assert empty.tabs.is_empty()
+    assert empty.active_tab.is_none()
+    assert empty.sidebar_filter == .Active
+    assert empty.themes.is_empty()
+    assert empty.theme.id == ""
+    assert empty.theme_colors.is_dark
+    assert empty.kit_metrics.sm == 4.0
+    assert empty.omarchy_snapshot.is_none()
+    assert empty.omarchy_style.is_none()
+    assert empty.omarchy_paths_override.is_none()
+    assert empty.overlay == .None
+    assert empty.rename_target.is_none()
+    assert empty.rename_input.text == ""
+    assert empty.base_dir_input.text == ""
+    assert empty.overlay_error.is_none()
+    assert empty.status.is_none()
+    assert empty.clock_secs == 0.0
+    assert empty.retained_image_paths.is_empty()
+    assert empty.tab_index("a.md").is_none()
+    assert empty.active_tab_index().is_none()
+    assert !empty.retains_image("/tmp/x.png")
+
+    let stamp = DiskStamp.new(1, 0, 1)
+    let first = TabState.new("a.md", "one", .Preview, stamp, false)
+    let second = TabState.unloaded("b.md", .Raw, stamp, false)
+    let state = AppState {
+        config: AppConfig { sidebar_collapsed: true, ..default_config() },
+        config_path: "/cfg/config.toml",
+        themes_dir: "/cfg/themes",
+        base_dir_resolved: "/notes",
+        notes: [NoteEntry.new("a.md", 1, 0, false)],
+        tabs: [first, second],
+        active_tab: .Some("b.md"),
+        sidebar_filter: .Archived,
+        overlay: .Settings,
+        status: .Some(StatusMessage.info("hi", 4.0)),
+        clock_secs: 2.25,
+        retained_image_paths: ["/notes/media/x.png"],
+        ..empty
+    }
+    assert state.config.sidebar_collapsed
+    assert state.config.base_dir == DEFAULT_BASE_DIR
+    assert state.config_path == "/cfg/config.toml"
+    assert state.themes_dir == "/cfg/themes"
+    assert state.base_dir_resolved == "/notes"
+    assert state.notes.len() == 1
+    assert state.tabs.len() == 2
+    assert state.active_tab == .Some("b.md")
+    assert state.sidebar_filter == .Archived
+    assert state.overlay == .Settings
+    assert state.clock_secs == 2.25
+    assert state.tab_index("a.md") == .Some(0)
+    assert state.tab_index("b.md") == .Some(1)
+    assert state.tab_index("c.md").is_none()
+    assert state.active_tab_index() == .Some(1)
+    assert state.retains_image("/notes/media/x.png")
+    assert !state.retains_image("/notes/media/y.png")
+    assert state.status.is_some()
+}
+
+test "AppState lookup helpers tolerate stale active tab ids" {
+    let stamp = DiskStamp.new(1, 0, 1)
+    let state = AppState {
+        tabs: [TabState.new("a.md", "one", .Preview, stamp, false)],
+        active_tab: .Some("gone.md"),
+        ..AppState.new()
+    }
+    assert state.tab_index("a.md") == .Some(0)
+    assert state.active_tab_index().is_none()
+}

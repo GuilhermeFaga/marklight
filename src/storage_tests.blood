@@ -1,0 +1,450 @@
+/// Unit tests for `marklight.storage`: atomic writes, TOML config, note
+/// management and attachments, ported from the Rust reference `storage/tests.rs`.
+namespace marklight.storage
+
+priv fn cfg_eq(a: marklight.domain.AppConfig, b: marklight.domain.AppConfig) -> bool {
+    a.base_dir == b.base_dir
+        && a.theme == b.theme
+        && a.follow_omarchy == b.follow_omarchy
+        && a.sidebar_collapsed == b.sidebar_collapsed
+        && a.default_mode == b.default_mode
+        && a.open_tabs == b.open_tabs
+        && a.active_tab == b.active_tab
+        && a.archived_files == b.archived_files
+}
+
+priv fn pasted_fails(dir: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = save_pasted_image(dir, bytes, 1700000000i64)?
+        false
+    } catch {
+        e => true,
+    }
+}
+
+priv fn invalid_name(raw: str) -> bool {
+    try {
+        let _ = validate_note_name(raw)?
+        false
+    } catch {
+        e => true,
+    }
+}
+
+priv fn invalid_base_validate(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        validate_base_dir(dir)?
+        false
+    } catch {
+        e => true,
+    }
+}
+
+priv fn invalid_base_ensure(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        ensure_base_dir(dir)?
+        false
+    } catch {
+        e => true,
+    }
+}
+
+test "pasted images are exclusive and validated" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-paste")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let empty: Vec<u8> = []
+        let bad: Vec<u8> = std.bytes.of_str("not png")
+        assert pasted_fails(dir, empty)
+        assert pasted_fails(dir, bad)
+        assert !(std.sys.Fs.exists(std.path.join(dir, "attachments"))?)
+        let first: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 102u8, 105u8, 114u8, 115u8, 116u8]
+        let second: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 115u8, 101u8, 99u8, 111u8, 110u8, 100u8]
+        let a: str = save_pasted_image(dir, first, 1700000000i64)?
+        let b: str = save_pasted_image(dir, second, 1700000000i64)?
+        assert a.starts_with("attachments/pasted-image-") && a.ends_with(".png")
+        assert a != b
+        let ra: Vec<u8> = std.sys.Fs.read(std.path.join(dir, a))?
+        let rb: Vec<u8> = std.sys.Fs.read(std.path.join(dir, b))?
+        assert ra == first
+        assert rb == second
+    }
+}
+
+test "imports copy external files without overwriting and reuse local files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-import")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let base: str = std.path.join(dir, "notes")
+        std.sys.Fs.make_dir_all(base)?
+        let local: str = std.path.join(base, "local.JPG")
+        std.sys.Fs.write(local, std.bytes.of_str("original"))?
+        let local_res = import_attachment_file(base, local)?
+        assert local_res.rel_path == "local.JPG"
+        assert local_res.is_image
+        assert !(std.sys.Fs.exists(std.path.join(base, "attachments"))?)
+        let dir_fails = try { let _ = import_attachment_file(base, dir)?; false } catch { e => true }
+        let missing_fails = try { let _ = import_attachment_file(base, std.path.join(base, "missing"))?; false } catch { e => true }
+        assert dir_fails && missing_fails
+        let cases: Vec<(str, str, bool)> = [
+            ("photo.png", "photo.png", true),
+            ("photo.png", "photo-2.png", true),
+            (".café.pdf", "café.pdf", false),
+            ("doc.txt", "doc.txt", false),
+        ]
+        for case in cases {
+            let name: str = case.0
+            let target: str = case.1
+            let image: bool = case.2
+            let src: str = std.path.join(dir, name)
+            std.sys.Fs.write(src, std.bytes.of_str(target))?
+            let result = import_attachment_file(base, src)?
+            assert result.rel_path == "attachments/${target}"
+            assert result.is_image == image
+            assert std.sys.Fs.read_text(std.path.join(base, result.rel_path))? == target
+        }
+        assert std.sys.Fs.read_text(std.path.join(base, "attachments/photo.png"))? == "photo.png"
+    }
+}
+
+test "media resolution decodes local files and confines relative paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-media")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let base: str = std.path.join(dir, "notes")
+        std.sys.Fs.make_dir_all(std.path.join(base, "attachments"))?
+        let cases: Vec<(str, str)> = [
+            ("photo.png", "attachments/photo.png"),
+            ("my pic.png", "attachments/my%20pic.png?q#f"),
+            ("my pic.png", " <attachments/my pic.png> "),
+            ("é.png", "attachments/%C3%A9.png"),
+        ]
+        for case in cases {
+            let name: str = case.0
+            let raw: str = case.1
+            let file: str = std.path.join(base, "attachments")
+            let path: str = std.path.join(file, name)
+            std.sys.Fs.write(path, std.bytes.of_str("data"))?
+            let canon: str = std.sys.Fs.resolve(path)?
+            assert resolve_media_path(base, raw, .None) == .Some(canon)
+        }
+        let outside: str = std.path.join(dir, "outside")
+        std.sys.Fs.write(outside, std.bytes.of_str("data"))?
+        assert resolve_media_path(base, "file://${outside}", .None) == .Some(outside.clone())
+        assert resolve_media_path(base, outside, .None) == .Some(outside.clone())
+        let _ = try std.sys.Fs.symlink(outside, std.path.join(base, "escape"))
+        let rejects: Vec<str> = [
+            "",
+            "HTTPS://example.org",
+            "data:image/png",
+            "mailto:x",
+            "missing",
+            "attachments",
+            "../outside",
+            "%2e%2e/outside",
+            "escape",
+        ]
+        for raw in rejects {
+            assert resolve_media_path(base, raw, .None).is_none()
+        }
+    }
+}
+
+test "markdown destinations normalize and escape" {
+    assert format_markdown_destination("a.png") == "a.png"
+    assert format_markdown_destination("dir\\my pic.png") == "<dir/my pic.png>"
+    assert format_markdown_destination("a(1).png") == "<a(1).png>"
+    assert format_markdown_destination("a<b>") == "<a\\<b\\>>"
+}
+
+test "config defaults roundtrip and parse errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-config")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "nested/config.toml")
+        let defaults: marklight.domain.AppConfig = marklight.domain.default_config()
+        assert cfg_eq(load_config(path)?, defaults)
+        let config = marklight.domain.AppConfig {
+            base_dir: dir.clone(),
+            archived_files: [std.path.join(dir, "é.md")],
+            open_tabs: ["notes.md"],
+            active_tab: .Some("notes.md"),
+            ..marklight.domain.default_config()
+        }
+        save_config(path, config)?
+        assert cfg_eq(load_config(path)?, config)
+        save_config(path, marklight.domain.default_config())?
+        assert cfg_eq(load_config(path)?, marklight.domain.default_config())
+        std.sys.Fs.write(path, std.bytes.of_str("theme = ["))?
+        let parse_failed = try {
+            let _ = load_config(path)?
+            false
+        } catch {
+            StorageError.ConfigParse { .. } => true,
+            e => false,
+        }
+        assert parse_failed
+    }
+}
+
+test "home lookup prefers home and falls back to userprofile" {
+    assert home_dir_from(.Some("/home/alice"), .Some("C:\\Users\\alice")) == .Some("/home/alice")
+    assert home_dir_from(.None, .Some("C:\\Users\\alice")) == .Some("C:\\Users\\alice")
+    assert home_dir_from(.Some(""), .Some("C:\\Users\\alice")) == .Some("C:\\Users\\alice")
+    assert home_dir_from(.None, .None).is_none()
+}
+
+test "tilde only expands a home component" {
+    let home: Option<str> = .Some("/home/alice")
+    assert expand_tilde_in("~", home) == "/home/alice"
+    assert expand_tilde_in("~/Notes", home) == "/home/alice/Notes"
+    assert expand_tilde_in("~other", home) == "~other"
+    assert expand_tilde_in("~", .None) == "~"
+    provide { std.sys.SystemEnv } {
+        assert expand_tilde("~other") == "~other"
+        let effective: Option<str> = home_dir()
+        if effective is .Some(h) {
+            assert expand_tilde("~/Notes") == std.path.join(h, "Notes")
+        } else {
+            assert expand_tilde("~") == "~"
+        }
+    }
+}
+
+test "missing base can be created but files are not folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-base")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let base: str = std.path.join(dir, "missing/notes")
+        assert invalid_base_validate(base)
+        assert normalize_note_path(std.path.join(base, "../notes"), "a.md") == std.path.join(base, "a.md")
+        ensure_base_dir(base)?
+        validate_base_dir(base)?
+        let file: str = std.path.join(base, "file")
+        std.sys.Fs.write(file, std.bytes.of_str(""))?
+        assert invalid_base_ensure(file)
+    }
+}
+
+test "flat scan orders ties and matches absolute archives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-scan")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(base, "folder.md"))?
+        let names: Vec<str> = [
+            "a.md",
+            "A.MD",
+            "B.md",
+            "z.md",
+            "folder.md/nested.md",
+            ".hidden.md",
+            ".marklight.0.tmp",
+            "draft.md.tmp",
+            "abc🙂",
+        ]
+        for name in names {
+            let seconds: i64 = if name == "z.md" { 200 } else { 100 }
+            let path: str = std.path.join(base, name)
+            std.sys.Fs.write(path, std.bytes.of_str("body"))?
+            std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: seconds * 1_000_000_000i64 } })?
+        }
+        let _ = try std.sys.Fs.symlink(std.path.join(base, "a.md"), std.path.join(base, "link.md"))
+        let archived: Vec<str> = [normalize_note_path(base, "a.md")]
+        let notes = scan_notes(std.path.join(base, "folder.md/.."), archived)?
+        let got: Vec<(str, bool)> = Vec.new()
+        for note in notes {
+            got.push((note.id.clone(), note.archived))
+        }
+        assert got.len() == 4
+        assert got[0].0 == "z.md" && !got[0].1
+        assert got[1].0 == "A.MD" && !got[1].1
+        assert got[2].0 == "a.md" && got[2].1
+        assert got[3].0 == "B.md" && !got[3].1
+    }
+}
+
+test "untitled ids reserve existing files and open drafts and create exclusively" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-untitled")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.write(std.path.join(base, "Untitled.md"), std.bytes.of_str("original"))?
+        let reserved: Vec<str> = ["Untitled 2.md"]
+        let id: str = next_untitled_id(base, reserved)
+        assert id == "Untitled 3.md"
+        assert !(std.sys.Fs.exists(std.path.join(base, id))?)
+        let stamp = create_note_exclusive(base, id, "hello")?
+        let loaded = load_note(base, id)?
+        assert loaded.content == "hello"
+        assert loaded.stamp == stamp
+        let exists_err = try {
+            let _ = create_note_exclusive(base, id, "replace")?
+            false
+        } catch {
+            StorageError.AlreadyExists { id: existing } => existing == id,
+            e => false,
+        }
+        assert exists_err
+        assert std.sys.Fs.read_text(std.path.join(base, id))? == "hello"
+        assert std.sys.Fs.read_text(std.path.join(base, "Untitled.md"))? == "original"
+        assert next_untitled_id(base, []) == "Untitled 2.md"
+        assert std.sys.Fs.list(base)?.len() == 2
+    }
+}
+
+test "delete note requires the expected fingerprint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-delete")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        let stamp = create_note_exclusive(base, "note.md", "keep")?
+        let path: str = std.path.join(base, "note.md")
+        std.sys.Fs.write(path, std.bytes.of_str("external"))?
+        let conflict = try {
+            delete_note(base, "note.md", .Some(stamp))?
+            false
+        } catch {
+            StorageError.ExternalConflict { id } => id == "note.md",
+            e => false,
+        }
+        assert conflict
+        assert std.sys.Fs.read_text(path)? == "external"
+        let current = stat_note(base, "note.md")?
+        delete_note(base, "note.md", .Some(current))?
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "names preserve unicode and reject unsafe components" {
+    let bad: Vec<str> = [
+        "",
+        "  ",
+        ".md",
+        " .secret",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "a\nb",
+    ]
+    for name in bad {
+        assert invalid_name(name)
+    }
+    assert validate_note_name(" Café 🙂 ")? == "Café 🙂.md"
+    assert validate_note_name(" Title.Md ")? == "Title.Md"
+}
+
+test "save replaces file and refuses stale edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-save")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        let id: str = "note.md"
+        let _ = create_note_exclusive(base, id, "")?
+        let path: str = std.path.join(base, id)
+        let chmod_fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        let _ = try std.sys.set_file_mode(chmod_fd, 384u32)
+        std.sys.Fs.close(chmod_fd)?
+        let stamp = stat_note(base, id)?
+        let original = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move original)
+        let saved = save_note(base, id, "hello", .Some(stamp))?
+        let orig_st = std.sys.Fs.stat_fd(original)?
+        assert orig_st.len == 0
+        let st = std.sys.Fs.stat(path)?
+        assert (st.mode.to_u32() & 511u32) == 384u32
+        let loaded = load_note(base, id)?
+        assert loaded.content == "hello"
+        assert loaded.stamp == saved
+        std.sys.Fs.write(path, std.bytes.of_str("other"))?
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 0i64 } })?
+        let conflict = try {
+            let _ = save_note(base, id, "overwrite", .Some(saved))?
+            false
+        } catch {
+            StorageError.ExternalConflict { id: cid } => cid == id,
+            e => false,
+        }
+        assert conflict
+        assert std.sys.Fs.read_text(path)? == "other"
+        let _ = save_note(base, id, "forced", .None)?
+        assert std.sys.Fs.read_text(path)? == "forced"
+        assert std.sys.Fs.list(base)?.len() == 1
+    }
+}
+
+test "rename returns archive keys and preserves collisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-rename")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.write(std.path.join(base, "a.md"), std.bytes.of_str("a"))?
+        std.sys.Fs.write(std.path.join(base, "b.md"), std.bytes.of_str("b"))?
+        let collision = try {
+            let _ = rename_note(base, "a.md", "b")?
+            false
+        } catch {
+            StorageError.AlreadyExists { id } => id == "b.md",
+            e => false,
+        }
+        assert collision
+        assert std.sys.Fs.read_text(std.path.join(base, "b.md"))? == "b"
+        let renamed = rename_note(base, "a.md", " c ")?
+        assert renamed.new_id == "c.md"
+        assert renamed.old_path == std.path.join(base, "a.md")
+        assert !(std.sys.Fs.exists(renamed.old_path)?)
+        assert renamed.new_path == std.path.join(base, "c.md")
+        assert std.sys.Fs.read_text(renamed.new_path)? == "a"
+        let again = rename_note(base, renamed.new_id, "c")?
+        assert again.new_id == "c.md"
+        assert again.old_path == renamed.new_path
+        assert again.new_path == renamed.new_path
+    }
+}
+
+test "scan hides blank and whitespace only notes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-blank")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let base: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.write(std.path.join(base, "empty.md"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(base, "spaces.md"), std.bytes.of_str(" \n\t\r "))?
+        std.sys.Fs.write(std.path.join(base, "content.md"), std.bytes.of_str("hello"))?
+        let archived: Vec<str> = [
+            normalize_note_path(base, "empty.md"),
+            normalize_note_path(base, "spaces.md"),
+        ]
+        let notes = scan_notes(base, archived)?
+        assert notes.len() == 1
+        assert notes[0].id == "content.md"
+        assert !notes[0].archived
+    }
+}
+
+test "atomic writes text and cleans temp files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("storage-atomic")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "file.txt")
+        atomic_write_text(path, "first")?
+        assert std.sys.Fs.read_text(path)? == "first"
+        atomic_write_text(path, "second")?
+        assert std.sys.Fs.read_text(path)? == "second"
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "storage error messages match the reference wording" {
+    assert StorageError.Io { message: "x" }.message() == "x"
+    assert StorageError.ConfigParse { message: "bad" }.message() == "Invalid configuration: bad"
+    assert StorageError.InvalidName { message: "n" }.message() == "Invalid note name: \"n\""
+    assert StorageError.AlreadyExists { id: "a.md" }.message() == "A note named a.md already exists"
+    assert StorageError.ExternalConflict { id: "a.md" }.message() == "a.md changed on disk"
+    assert StorageError.InvalidBaseDir { message: "no" }.message() == "Invalid notes folder: no"
+}

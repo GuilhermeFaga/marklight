@@ -1,0 +1,1413 @@
+/// Unit tests for `marklight.app`, ported from the Rust reference
+/// `src/app/tests.rs`. Every test uses its own TempDir and cleans it up.
+namespace marklight.app
+
+// ---------------------------------------------------------------------------
+// Fixtures and helpers
+// ---------------------------------------------------------------------------
+
+priv fn omarchy_paths_for_root(root: str) -> marklight.domain.OmarchyPaths {
+    marklight.domain.OmarchyPaths.new(
+        std.path.join(root, "xdg-config"),
+        std.path.join(root, "xdg-state"),
+        std.path.join(root, "omarchy-install"),
+    )
+}
+
+priv fn write_default_config(root: str) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let config = marklight.domain.AppConfig {
+        base_dir: std.path.join(root, "notes"),
+        ..marklight.domain.default_config()
+    }
+    marklight.storage.save_config(std.path.join(root, "config.toml"), config)?
+}
+
+priv fn load_root(root: str) -> marklight.domain.AppState needs { std.sys.Env, std.sys.Fs } {
+    marklight.app.init_with_paths_and_omarchy(
+        std.path.join(root, "config.toml"),
+        std.path.join(root, "themes"),
+        omarchy_paths_for_root(root),
+    )
+}
+
+priv fn omarchy_colors() -> str {
+    let s: str = "mode = \"dark\"\n"
+    s.push("accent = \"#aabbcc\"\n")
+    s.push("selection = \"#223344\"\n")
+    s.push("muted = \"#667788\"\n")
+    s.push("background = \"#101418\"\n")
+    s.push("dark_background = \"#0c0f12\"\n")
+    s.push("darker_background = \"#080a0c\"\n")
+    s.push("lighter_background = \"#181d22\"\n")
+    s.push("foreground = \"#eef2f5\"\n")
+    s.push("dark_foreground = \"#778899\"\n")
+    s.push("light_foreground = \"#dde3e8\"\n")
+    s.push("bright_foreground = \"#ffffff\"\n")
+    s.push("red = \"#ff0000\"\n")
+    s.push("yellow = \"#ffff00\"\n")
+    s.push("green = \"#00ff00\"\n")
+    s.push("cyan = \"#00ffff\"\n")
+    s.push("blue = \"#aabbcc\"\n")
+    s.push("magenta = \"#ff00ff\"\n")
+    s.push("orange = \"#ff8800\"\n")
+    s.push("brown = \"#884400\"\n")
+    s
+}
+
+priv fn write_omarchy_colors(root: str) -> marklight.domain.OmarchyPaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = omarchy_paths_for_root(root)
+    let theme = std.path.join(paths.state_home, "omarchy/current/theme")
+    std.sys.Fs.make_dir_all(theme)?
+    std.sys.write_text(std.path.join(theme, "colors.toml"), omarchy_colors())?
+    std.sys.write_text(std.path.join(paths.state_home, "omarchy/current/theme.name"), "tea-house\n")?
+    paths
+}
+
+priv fn write_classic_omarchy_colors(root: str) -> marklight.domain.OmarchyPaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = omarchy_paths_for_root(root)
+    let current = std.path.join(paths.config_home, "omarchy/current")
+    let theme = std.path.join(current, "theme")
+    std.sys.Fs.make_dir_all(theme)?
+    std.sys.write_text(std.path.join(theme, "colors.toml"), omarchy_colors())?
+    std.sys.write_text(std.path.join(current, "theme.name"), "tea-house\n")?
+    paths
+}
+
+priv fn write_dropin_theme(root: str, id: str, name: str, background: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "themes")
+    std.sys.Fs.make_dir_all(dir)?
+    let yaml: str = "scheme: ${name}\nauthor: Test\nbase00: '${background}'\n"
+    let digits = "0123456789ABCDEF"
+    let i: u64 = 1
+    while i < 16 {
+        let d = digits[i..i + 1].clone()
+        yaml.push("base0${d}: 'eeeeee'\n")
+        i += 1
+    }
+    std.sys.write_text(std.path.join(dir, "${id}.yaml"), yaml)?
+}
+
+priv fn png_bytes() -> Vec<u8> {
+    [137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8,0u8,0u8,0u8,13u8,73u8,72u8,68u8,82u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,1u8,8u8,0u8,0u8,0u8,0u8,58u8,126u8,155u8,85u8,0u8,0u8,0u8,10u8,73u8,68u8,65u8,84u8,120u8,156u8,99u8,96u8,0u8,0u8,0u8,2u8,0u8,1u8,72u8,175u8,164u8,113u8,0u8,0u8,0u8,0u8,73u8,69u8,78u8,68u8,174u8,66u8,96u8,130u8]
+}
+
+priv fn send(mut s: marklight.domain.AppState, move cmd: marklight.domain.Command) needs { std.sys.Env, std.sys.Fs } {
+    marklight.app.dispatch(mut s, move cmd)
+}
+
+priv fn active_i(s: marklight.domain.AppState) -> u64 {
+    let id = s.active_tab ?? return std.u64.MAX
+    let idx = s.tab_index(id)
+    match idx {
+        .Some(i) => i,
+        .None => std.u64.MAX,
+    }
+}
+
+priv fn edit(mut s: marklight.domain.AppState, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let i = active_i(s)
+    assert i != std.u64.MAX
+    s.tabs[i].buffer = marklight.domain.TextBuffer.new(text)
+    marklight.app.dispatch(mut s, marklight.domain.Command.MarkActiveEdited)
+}
+
+priv fn persisted_tabs(s: marklight.domain.AppState) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
+    let config = try {
+        marklight.storage.load_config(s.config_path)?
+    } catch {
+        e => {
+            assert false
+            marklight.domain.default_config()
+        }
+    }
+    (config.open_tabs, config.active_tab)
+}
+
+priv fn joined(xs: Vec<str>) -> str {
+    std.text.join(xs, ",")
+}
+
+priv fn residency(s: marklight.domain.AppState) -> str {
+    let out: str = ""
+    for tab in s.tabs {
+        let loaded: str = if tab.is_loaded() { "1" } else { "0" }
+        out.push("${tab.id}|${loaded}|${tab.buffer.text}\n")
+    }
+    out
+}
+
+priv fn status_text(s: marklight.domain.AppState) -> str {
+    match s.status {
+        .Some(m) => m.text.clone(),
+        .None => "",
+    }
+}
+
+priv fn status_kind(s: marklight.domain.AppState) -> marklight.domain.StatusKind {
+    match s.status {
+        .Some(m) => m.kind,
+        .None => marklight.domain.StatusKind.Info,
+    }
+}
+
+priv fn omarchy_style_of(s: marklight.domain.AppState) -> marklight.domain.OmarchyStyle {
+    match s.omarchy_style {
+        .Some(st) => st,
+        .None => marklight.domain.OmarchyStyle.default(),
+    }
+}
+
+priv fn has_active_omarchy(s: marklight.domain.AppState) -> bool {
+    match s.omarchy_snapshot {
+        .Some(snapshot) => snapshot.definition.id == s.theme.id,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paste and attachments
+// ---------------------------------------------------------------------------
+
+test "pasted image replaces selection and resolves from the workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-paste-image")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "éold!")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        let i = active_i(s)
+        s.tabs[i].buffer.set_selection(5, 2)
+        send(mut s, marklight.domain.Command.PasteImage { png: png_bytes() })
+        let tab = s.tabs[i]
+        let text = tab.buffer.text.clone()
+        assert text.starts_with("é![](") && text.ends_with(")!")
+        let marker = "attachments/"
+        let start = text.find(marker) ?? 0u64
+        let rel = text[start..text.len - 2].clone()
+        assert rel.starts_with("attachments/pasted-image-") && rel.ends_with(".png")
+        let stored = std.sys.Fs.read(std.path.join(s.base_dir_resolved, rel))?
+        assert stored == png_bytes()
+        let caret = text.len - 1
+        assert tab.buffer.cursor_start == caret && tab.buffer.cursor_end == caret
+        assert tab.is_dirty()
+        match tab.dirty_since {
+            .Some(since) => assert since == s.clock_secs,
+            .None => assert false,
+        }
+        assert status_text(s) == "Pasted image"
+        let resolved = marklight.storage.resolve_media_path(s.base_dir_resolved, rel, .None)
+        assert resolved.is_some()
+        if resolved is .Some(path) {
+            let canon = std.sys.Fs.resolve(std.path.join(s.base_dir_resolved, rel))?
+            assert path == canon
+        }
+        assert marklight.storage.resolve_media_path(s.base_dir_resolved, "attachments/missing.png", .None).is_none()
+        assert marklight.storage.resolve_media_path(s.base_dir_resolved, "https://example.org/photo.png", .None).is_none()
+    }
+}
+
+test "media paste requires an editable note before writing files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-paste-target")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let file = std.path.join(root, "photo.png")
+        std.sys.Fs.write(file, png_bytes())?
+        let archived: bool = false
+        let round: u64 = 0
+        while round < 2 {
+            if archived {
+                send(mut s, marklight.domain.Command.NewNote)
+                edit(mut s, "task")
+                send(mut s, marklight.domain.Command.SaveActiveNow)
+                let id = s.active_tab.clone() ?? ""
+                send(mut s, marklight.domain.Command.ToggleArchiveActive)
+                send(mut s, marklight.domain.Command.OpenNote(id))
+            }
+            let missing_status: str = if archived { "Restore archived note to edit" } else { "Open a note first" }
+            send(mut s, marklight.domain.Command.PasteImage { png: png_bytes() })
+            assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, "attachments"))?
+            assert status_text(s) == missing_status
+            send(mut s, marklight.domain.Command.PasteFiles([file.clone()]))
+            assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, "attachments"))?
+            assert status_text(s) == missing_status
+            archived = true
+            round += 1
+        }
+        let tab = s.tabs[active_i(s)]
+        assert tab.buffer.text == "task"
+        assert !tab.is_dirty()
+    }
+}
+
+test "pasted files use image alt text and link filenames in input order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-paste-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let p0 = std.path.join(root, "photo.png")
+        let p1 = std.path.join(root, "notes.pdf")
+        let p2 = std.path.join(root, "my notes.pdf")
+        std.sys.Fs.write(p0, png_bytes())?
+        std.sys.Fs.write(p1, std.bytes.of_str("document"))?
+        std.sys.Fs.write(p2, std.bytes.of_str("document"))?
+        send(mut s, marklight.domain.Command.PasteFiles([p0, p1, p2]))
+        let tab = s.tabs[active_i(s)]
+        assert tab.buffer.text == "![photo](attachments/photo.png)\n[notes.pdf](attachments/notes.pdf)\n[my notes.pdf](<attachments/my notes.pdf>)"
+        assert tab.is_dirty()
+        assert status_text(s) == "Attached 3 files"
+        assert std.sys.Fs.read(std.path.join(s.base_dir_resolved, "attachments/photo.png"))? == png_bytes()
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, "attachments/notes.pdf"))? == "document"
+    }
+}
+
+test "failed import preserves selection until a file succeeds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-paste-partial")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "replace")
+        let i = active_i(s)
+        s.tabs[i].buffer.set_selection(0, 7)
+        let missing = std.path.join(root, "missing")
+        send(mut s, marklight.domain.Command.PasteFiles([missing.clone()]))
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        assert s.tabs[i].buffer.text == "replace"
+        let file = std.path.join(root, "a.txt")
+        std.sys.Fs.write(file, std.bytes.of_str("ok"))?
+        send(mut s, marklight.domain.Command.PasteFiles([missing, file]))
+        assert s.tabs[i].buffer.text == "[a.txt](attachments/a.txt)"
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs, session restore and navigation
+// ---------------------------------------------------------------------------
+
+test "restores existing tabs once in order with active fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-restore-tabs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        assert std.sys.Fs.exists(s.base_dir_resolved)?
+        for id in ["a.md", "b.md", "c.md"] {
+            std.sys.write_text(std.path.join(s.base_dir_resolved, id), id)?
+        }
+        s.config.open_tabs = ["b.md", "missing.md", "a.md", "b.md"]
+        s.config.active_tab = .Some("missing.md")
+        let _ = s.config.add_archived(marklight.storage.normalize_note_path(s.base_dir_resolved, "b.md"))
+        marklight.storage.save_config(s.config_path, s.config)?
+        let s = load_root(root)
+        assert s.notes.len() == 3
+        assert joined(s.config.open_tabs) == "b.md,a.md"
+        assert s.active_tab == .Some("b.md")
+        assert s.tabs[0].mode == marklight.domain.ViewMode.Read
+        assert s.tabs[0].archived
+    }
+}
+
+test "navigation wraps and reopening selects without duplication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-navigation")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let ids: Vec<str> = Vec.new()
+        let round: u64 = 0
+        while round < 9 {
+            send(mut s, marklight.domain.Command.NewNote)
+            ids.push(s.active_tab.clone() ?? "")
+            round += 1
+        }
+        send(mut s, marklight.domain.Command.NextTab)
+        assert s.active_tab == .Some(ids[0].clone())
+        send(mut s, marklight.domain.Command.PrevTab)
+        assert s.active_tab == .Some(ids[8].clone())
+        let i: u64 = 0
+        while i < 8 {
+            send(mut s, marklight.domain.Command.SelectTabIndex(i))
+            assert s.active_tab == .Some(ids[i].clone())
+            i += 1
+        }
+        send(mut s, marklight.domain.Command.SelectTabIndex(std.u64.MAX))
+        assert s.active_tab == .Some(ids[8].clone())
+        send(mut s, marklight.domain.Command.OpenNote(ids[2].clone()))
+        assert s.tabs.len() == 9
+        assert s.active_tab == .Some(ids[2].clone())
+        send(mut s, marklight.domain.Command.SelectTab(ids[3].clone()))
+        let reloaded = load_root(root)
+        assert reloaded.tabs.is_empty() && reloaded.active_tab.is_none()
+    }
+}
+
+test "closing prefers right then left then empty session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-close")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let ids: Vec<str> = Vec.new()
+        let round: u64 = 0
+        while round < 3 {
+            send(mut s, marklight.domain.Command.NewNote)
+            ids.push(s.active_tab.clone() ?? "")
+            round += 1
+        }
+        send(mut s, marklight.domain.Command.SelectTabIndex(1))
+        send(mut s, marklight.domain.Command.CloseTab(ids[1].clone()))
+        assert s.active_tab == .Some(ids[2].clone())
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        assert s.active_tab == .Some(ids[0].clone())
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        let reloaded = load_root(root)
+        assert reloaded.tabs.is_empty() && reloaded.notes.is_empty()
+        assert std.sys.Fs.list(s.base_dir_resolved)?.len() == 0
+    }
+}
+
+test "autosave debounces from last edit and refreshes stamp" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-autosave")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let path = std.path.join(s.base_dir_resolved, s.tabs[0].id.clone())
+        edit(mut s, "draft")
+        assert !poll(mut s, 0.25)
+        edit(mut s, "final")
+        assert !poll(mut s, 0.74)
+        assert !std.sys.Fs.exists(path.clone())?
+        assert poll(mut s, 0.75)
+        assert std.sys.Fs.read_text(path.clone())? == "final"
+        assert !s.tabs[0].is_dirty()
+        match s.tabs[0].dirty_since {
+            .None => {}
+            .Some(_) => assert false,
+        }
+        edit(mut s, "again")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        assert std.sys.Fs.read_text(path)? == "again"
+        assert poll(mut s, 3.75)
+        assert s.status.is_none()
+    }
+}
+
+test "conflicts stop retries and block destructive commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-conflict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "initial")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        let root_dir = s.base_dir_resolved.clone()
+        let path = std.path.join(root_dir, s.tabs[0].id.clone())
+        edit(mut s, "local")
+        std.sys.write_text(path.clone(), "external")?
+        assert poll(mut s, 1.0)
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        assert !poll(mut s, 2.0)
+        let other = std.path.join(root, "other")
+        send(mut s, marklight.domain.Command.ReloadNotes)
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        send(mut s, marklight.domain.Command.ToggleArchiveActive)
+        send(mut s, marklight.domain.Command.ApplyBaseDir(other))
+        let tab = s.tabs[0]
+        assert tab.is_dirty() && !tab.archived
+        assert tab.buffer.text == "local"
+        assert s.base_dir_resolved == root_dir
+        assert std.sys.Fs.read_text(path)? == "external"
+    }
+}
+
+test "archive flushes and locks note until restored" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-archive")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.tabs[0].id.clone()
+        edit(mut s, "settled")
+        send(mut s, marklight.domain.Command.ArchiveNote(id.clone()))
+        assert s.tabs.is_empty() && visible_notes(s).is_empty()
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.SetSidebarFilter(marklight.domain.SidebarFilter.Archived))
+        assert visible_notes(s)[0].id == id
+        send(mut s, marklight.domain.Command.OpenNote(id.clone()))
+        assert s.tabs[0].buffer.text == "settled"
+        send(mut s, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Raw))
+        assert s.tabs[0].mode == marklight.domain.ViewMode.Read
+        send(mut s, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Preview))
+        assert s.tabs[0].mode == marklight.domain.ViewMode.Read
+        send(mut s, marklight.domain.Command.CycleMode)
+        assert s.tabs[0].mode == marklight.domain.ViewMode.Read
+        send(mut s, marklight.domain.Command.ToggleArchiveActive)
+        assert !s.tabs[0].archived
+        assert s.tabs[0].mode == s.config.default_mode
+        assert visible_notes(load_root(root)).len() == 1
+    }
+}
+
+test "rename keeps modal on collision then migrates archived session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-rename")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.tabs[0].id.clone()
+        edit(mut s, "kept")
+        send(mut s, marklight.domain.Command.ToggleArchiveActive)
+        send(mut s, marklight.domain.Command.OpenNote(id.clone()))
+        std.sys.write_text(std.path.join(s.base_dir_resolved, "taken.md"), "")?
+        send(mut s, marklight.domain.Command.StartRenameActive)
+        let sel = s.rename_input.selection_range()
+        assert s.overlay == .Rename
+        assert sel.start == 0 && sel.end == s.rename_input.text.len
+        s.rename_input = marklight.domain.TextBuffer.new("taken")
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert s.overlay == .Rename && s.overlay_error.is_some()
+        s.rename_input = marklight.domain.TextBuffer.new("done")
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, id.clone()))?
+        assert s.tabs[active_i(s)].id == "done.md"
+        let reloaded = load_root(root)
+        assert reloaded.config.archived_files.len() == 1
+        assert reloaded.tabs[active_i(reloaded)].archived
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme and Omarchy flows
+// ---------------------------------------------------------------------------
+
+test "omarchy default follows and explicit theme opts out until selected back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-follow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let paths = write_omarchy_colors(root)?
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        let looknfeel = std.path.join(paths.config_home, "hypr/looknfeel.lua")
+        std.sys.write_text(looknfeel, "hl.config({ decoration = { rounding = 6 } })\n")?
+
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert s.theme_colors.accent == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+        assert s.kit_metrics.sm == 4.0
+        assert omarchy_style_of(s).rounding == 6.0
+        assert s.config.follows_omarchy()
+
+        send(mut s, marklight.domain.Command.SelectTheme("nord"))
+        assert s.theme.id == "nord"
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x2e, 0x34, 0x40)
+        assert s.config.follow_omarchy == .Some(false)
+        assert load_root(root).theme.id == "nord"
+
+        send(mut s, marklight.domain.Command.SelectTheme(marklight.domain.OMARCHY_THEME_ID))
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert s.theme_colors.accent == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+        assert s.config.follow_omarchy == .Some(true)
+        assert load_root(root).theme.id == marklight.domain.OMARCHY_THEME_ID
+    }
+}
+
+test "legacy configs follow omarchy only for default theme" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let _ = write_omarchy_colors(root)?
+        let config_path = std.path.join(root, "config.toml")
+        let base = std.path.join(root, "notes")
+        std.sys.write_text(config_path.clone(), "base_dir = \"${base}\"\n")?
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.config.follow_omarchy.is_none()
+        assert s.status.is_none()
+
+        std.sys.write_text(config_path, "base_dir = \"${base}\"\ntheme = \"nord\"\n")?
+        s = load_root(root)
+        assert s.theme.id == "nord"
+        assert s.config.follow_omarchy.is_none()
+        assert s.status.is_none()
+    }
+}
+
+test "missing or invalid omarchy preserves base16 fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-fallback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.DEFAULT_THEME_ID
+        assert s.status.is_none()
+
+        let paths = omarchy_paths_for_root(root)
+        let theme_dir = std.path.join(paths.state_home, "omarchy/current/theme")
+        std.sys.Fs.make_dir_all(theme_dir.clone())?
+        std.sys.write_text(
+            std.path.join(theme_dir.clone(), "colors.toml"),
+            "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n",
+        )?
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.DEFAULT_THEME_ID
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x1e, 0x1e, 0x2e)
+        assert status_kind(s) == marklight.domain.StatusKind.ThemeError
+        assert status_text(s).contains("missing accent")
+
+        std.sys.write_text(std.path.join(theme_dir.clone(), "colors.toml"), omarchy_colors())?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.status.is_none()
+
+        let config = marklight.storage.load_config(s.config_path)?
+        config.theme = "nord"
+        config.follow_omarchy = .Some(false)
+        marklight.storage.save_config(s.config_path, config)?
+        let s = load_root(root)
+        assert s.theme.id == "nord"
+        assert s.status.is_none()
+    }
+}
+
+test "settings offers omarchy switch away and back and reloads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-settings-theme")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let paths = write_omarchy_colors(root)?
+        let looknfeel = std.path.join(paths.config_home, "hypr/looknfeel.lua")
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(looknfeel.clone(), "hl.config({ decoration = { rounding = 6 } })\n")?
+
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.OpenSettings)
+        assert s.overlay == .Settings
+        send(mut s, marklight.domain.Command.ToggleSettings)
+        assert s.overlay == .None
+        send(mut s, marklight.domain.Command.OpenSettings)
+        send(mut s, marklight.domain.Command.SelectTheme("catppuccin-latte"))
+        assert s.theme.id == "catppuccin-latte"
+        assert s.config.follow_omarchy == .Some(false)
+        let saved = marklight.storage.load_config(s.config_path)?
+        assert saved.follow_omarchy == .Some(false)
+
+        send(mut s, marklight.domain.Command.SelectTheme(marklight.domain.OMARCHY_THEME_ID))
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.config.follow_omarchy == .Some(true)
+        assert s.kit_metrics.sm == 4.0
+
+        std.sys.write_text(looknfeel, "hl.config({ decoration = { rounding = 0 } })\n")?
+        let colors_path = std.path.join(paths.state_home, "omarchy/current/theme/colors.toml")
+        let new_colors = omarchy_colors().replace("#101418", "#202830")
+        std.sys.write_text(colors_path, new_colors)?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x20, 0x28, 0x30)
+        assert s.kit_metrics.sm == 0.0
+        assert s.status.is_none()
+    }
+}
+
+test "classic omarchy config layout follows theme and conf geometry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-classic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let paths = write_classic_omarchy_colors(root)?
+        let looknfeel = std.path.join(paths.config_home, "hypr/looknfeel.conf")
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(
+            looknfeel.clone(),
+            "general {\n  border_size = 5\n  col.active_border = rgb(112233)\n}\ndecoration {\n  rounding = 6\n}\n",
+        )?
+
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x10, 0x14, 0x18)
+        assert s.theme_colors.accent == marklight.domain.rgb(0xaa, 0xbb, 0xcc)
+        let style = omarchy_style_of(s)
+        assert style.rounding == 6.0
+        assert style.window_border_width == 5.0
+        assert style.control_border_width == 1.0
+        assert style.popup_border_width == 2.0
+        assert style.active_border == .Some(marklight.domain.rgb(0x11, 0x22, 0x33))
+        assert s.kit_metrics.sm == 4.0
+        assert has_active_omarchy(s)
+
+        std.sys.write_text(looknfeel, "decoration {\n  rounding = 0\n}\n")?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.kit_metrics.sm == 0.0
+        assert omarchy_style_of(s).window_border_width == 2.0
+        assert omarchy_style_of(s).active_border == .Some(marklight.domain.rgb(0xaa, 0xbb, 0xcc))
+        assert s.status.is_none()
+    }
+}
+
+test "invalid omarchy reload keeps previous valid theme and explicit preference" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-invalid-reload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let paths = write_omarchy_colors(root)?
+        let looknfeel = std.path.join(paths.config_home, "hypr/looknfeel.lua")
+        std.sys.Fs.make_dir_all(std.path.join(paths.config_home, "hypr"))?
+        std.sys.write_text(looknfeel, "hl.config({ decoration = { rounding = 6 } })\n")?
+
+        let s = load_root(root)
+        let colors = s.theme_colors
+        let kit_sm = s.kit_metrics.sm
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        let colors_path = std.path.join(paths.state_home, "omarchy/current/theme/colors.toml")
+
+        std.sys.write_text(colors_path.clone(), "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n")?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme_colors == colors
+        assert s.kit_metrics.sm == kit_sm
+        assert omarchy_style_of(s).rounding == 6.0
+        assert status_kind(s) == marklight.domain.StatusKind.ThemeError
+        assert status_text(s).contains("missing accent")
+
+        let new_colors = omarchy_colors().replace("#101418", "#202830")
+        std.sys.write_text(colors_path.clone(), new_colors)?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x20, 0x28, 0x30)
+        assert s.status.is_none()
+
+        std.sys.write_text(colors_path, "background = '#101418'\nforeground = '#ffffff'\nred = 'oops'\n")?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert status_kind(s) == marklight.domain.StatusKind.ThemeError
+
+        send(mut s, marklight.domain.Command.SelectTheme("nord"))
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme.id == "nord"
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x2e, 0x34, 0x40)
+        assert s.config.follow_omarchy == .Some(false)
+        assert s.config.theme == "nord"
+        assert s.status.is_none()
+    }
+}
+
+test "theme reload preserves unrelated errors and note content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-theme-reload-errors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let paths = write_omarchy_colors(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "original")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        let id = s.active_tab.clone() ?? ""
+        let note_path = std.path.join(s.base_dir_resolved, id)
+        send(mut s, marklight.domain.Command.PasteFiles([std.path.join(root, "missing")]))
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        let error_text = status_text(s)
+        assert !s.tabs[active_i(s)].is_dirty()
+
+        std.sys.write_text(note_path, "changed on disk")?
+        let colors_path = std.path.join(paths.state_home, "omarchy/current/theme/colors.toml")
+        std.sys.write_text(colors_path, omarchy_colors().replace("#101418", "#202830"))?
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x20, 0x28, 0x30)
+        assert status_text(s) == error_text && status_kind(s) == marklight.domain.StatusKind.Error
+        assert s.tabs[active_i(s)].buffer.text == "original"
+
+        send(mut s, marklight.domain.Command.ReloadNotes)
+        assert s.tabs[active_i(s)].buffer.text == "changed on disk"
+    }
+}
+
+test "omarchy dropin collision wins over adapter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-omarchy-collision")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let _ = write_omarchy_colors(root)?
+        write_dropin_theme(root, "omarchy", "Drop In", "123456")?
+
+        let s = load_root(root)
+        assert s.theme.id == marklight.domain.DEFAULT_THEME_ID
+        assert s.omarchy_snapshot.is_none()
+        assert !has_active_omarchy(s)
+        let dropin_name = ""
+        for theme in s.themes {
+            if theme.id == marklight.domain.OMARCHY_THEME_ID {
+                dropin_name = theme.name.clone()
+            }
+        }
+        assert dropin_name == "Drop In"
+
+        send(mut s, marklight.domain.Command.SelectTheme(marklight.domain.OMARCHY_THEME_ID))
+        assert s.theme.id == marklight.domain.OMARCHY_THEME_ID
+        assert s.theme.name == "Drop In"
+        assert s.theme_colors.editor_bg == marklight.domain.rgb(0x12, 0x34, 0x56)
+        assert s.config.follow_omarchy == .Some(false)
+        assert s.config.theme == marklight.domain.OMARCHY_THEME_ID
+        assert !has_active_omarchy(s)
+        assert load_root(root).theme.name == "Drop In"
+    }
+}
+
+test "theme selection persists and missing selection preserves colors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-theme-selection")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let before = s.theme_colors
+        let chosen = ""
+        for theme in s.themes {
+            if marklight.themes.compute_colors(theme) != before {
+                chosen = theme.id.clone()
+                break
+            }
+        }
+        assert chosen.len() > 0
+        send(mut s, marklight.domain.Command.SelectTheme(chosen.clone()))
+        assert s.theme_colors != before
+        send(mut s, marklight.domain.Command.SelectTheme("not-a-theme"))
+        assert s.theme.id == chosen
+        assert s.theme_colors == load_root(root).theme_colors
+        assert status_kind(s) == marklight.domain.StatusKind.ThemeError
+    }
+}
+
+test "folder change flushes old session without moving files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-folder")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let old = std.path.join(s.base_dir_resolved, s.tabs[0].id.clone())
+        edit(mut s, "stay here")
+        let fresh = std.path.join(root, "new")
+        std.sys.Fs.make_dir_all(fresh.clone())?
+        std.sys.write_text(std.path.join(fresh, "other.md"), "other")?
+        send(mut s, marklight.domain.Command.OpenSettings)
+        s.base_dir_input = marklight.domain.TextBuffer.new(" ${old} ")
+        send(mut s, marklight.domain.Command.ApplyBaseDirFromInput)
+        assert s.overlay == .Settings && s.overlay_error.is_some()
+        assert s.tabs.len() == 1
+        edit(mut s, "updated")
+        send(mut s, marklight.domain.Command.ApplyBaseDir(fresh.clone()))
+        assert std.sys.Fs.read_text(old)? == "updated"
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        assert s.notes.len() == 1
+        assert s.notes[0].id == "other.md"
+        assert load_root(root).base_dir_resolved == fresh
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Residency and draft lifecycle
+// ---------------------------------------------------------------------------
+
+test "session restore keeps only the active buffer and selection swaps residency" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-residency")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        for id in ["a.md", "b.md", "c.md"] {
+            std.sys.write_text(std.path.join(s.base_dir_resolved, id), "body of ${id}")?
+        }
+        s.config.open_tabs = ["a.md", "b.md", "c.md"]
+        s.config.active_tab = .Some("b.md")
+        marklight.storage.save_config(s.config_path, s.config)?
+
+        let s = load_root(root)
+        assert s.active_tab == .Some("b.md")
+        assert residency(s) == "a.md|0|\nb.md|1|body of b.md\nc.md|0|\n"
+
+        send(mut s, marklight.domain.Command.SelectTab("a.md"))
+        assert residency(s) == "a.md|1|body of a.md\nb.md|0|\nc.md|0|\n"
+
+        edit(mut s, "unsaved draft")
+        send(mut s, marklight.domain.Command.SelectTab("c.md"))
+        assert residency(s) == "a.md|1|unsaved draft\nb.md|0|\nc.md|1|body of c.md\n"
+    }
+}
+
+test "selecting a tab whose file vanished keeps the current buffer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-vanished-select")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        for id in ["a.md", "b.md"] {
+            std.sys.write_text(std.path.join(s.base_dir_resolved, id), "body of ${id}")?
+        }
+        s.config.open_tabs = ["a.md", "b.md"]
+        s.config.active_tab = .Some("a.md")
+        marklight.storage.save_config(s.config_path, s.config)?
+        let s = load_root(root)
+        assert s.tabs[0].is_loaded() && !s.tabs[1].is_loaded()
+        std.sys.Fs.remove(std.path.join(s.base_dir_resolved, "b.md"))?
+        send(mut s, marklight.domain.Command.SelectTab("b.md"))
+        assert s.active_tab == .Some("a.md")
+        assert s.tabs[0].is_loaded()
+        assert s.tabs[0].buffer.text == "body of a.md"
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+    }
+}
+
+test "retained images drop when they leave the keep set" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-retained")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        send(mut s, marklight.domain.Command.PasteImage { png: png_bytes() })
+        let text = s.tabs[active_i(s)].buffer.text.clone()
+        assert text.starts_with("![](") && text.ends_with(")")
+        let rel = text[4..text.len - 1].clone()
+        let resolved = marklight.storage.resolve_media_path(s.base_dir_resolved, rel.clone(), .None)
+        assert resolved.is_some()
+        let path = match resolved {
+            .Some(p) => p,
+            .None => ""
+        }
+        let canon = std.sys.Fs.resolve(std.path.join(s.base_dir_resolved, rel))?
+        assert path == canon
+
+        s.retained_image_paths = [path.clone()]
+        retain_only_images(mut s, [path.clone()])
+        assert s.retains_image(path.clone())
+        retain_only_images(mut s, [])
+        assert s.retained_image_paths.is_empty()
+        assert marklight.storage.resolve_media_path(s.base_dir_resolved, rel, .None).is_some()
+    }
+}
+
+test "startup drops unreadable active tab and falls back to next valid tab" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-unreadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let bad = std.path.join(s.base_dir_resolved, "bad.md")
+        std.sys.Fs.write(bad.clone(), [0xffu8, 0xfeu8, 0xfdu8])?
+        std.sys.write_text(std.path.join(s.base_dir_resolved, "good.md"), "ok")?
+        s.config.open_tabs = ["bad.md", "good.md"]
+        s.config.active_tab = .Some("bad.md")
+        marklight.storage.save_config(s.config_path, s.config)?
+
+        let s = load_root(root)
+        assert s.active_tab == .Some("good.md")
+        assert s.tabs.len() == 1
+        assert s.tabs[0].is_loaded()
+        assert s.tabs[0].buffer.text == "ok"
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        assert std.sys.Fs.read(bad)? == [0xffu8, 0xfeu8, 0xfdu8]
+    }
+}
+
+test "closing active tab skips vanished neighbor and persists" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-close-vanished")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        for id in ["a.md", "b.md", "c.md"] {
+            std.sys.write_text(std.path.join(s.base_dir_resolved, id), "body of ${id}")?
+        }
+        s.config.open_tabs = ["a.md", "b.md", "c.md"]
+        s.config.active_tab = .Some("a.md")
+        marklight.storage.save_config(s.config_path, s.config)?
+
+        let s = load_root(root)
+        std.sys.Fs.remove(std.path.join(s.base_dir_resolved, "b.md"))?
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        assert s.active_tab == .Some("c.md")
+        assert s.tabs.len() == 1
+        assert s.tabs[0].is_loaded()
+        assert s.tabs[0].buffer.text == "body of c.md"
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        let (open, _) = persisted_tabs(s)
+        assert joined(open) == "c.md"
+    }
+}
+
+test "new draft stays transient until first nonblank text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-draft")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        std.sys.write_text(std.path.join(s.base_dir_resolved, "Untitled.md"), "existing")?
+        send(mut s, marklight.domain.Command.ReloadNotes)
+        send(mut s, marklight.domain.Command.NewNote)
+        let first = s.active_tab.clone() ?? ""
+        assert first == "Untitled 2.md"
+        send(mut s, marklight.domain.Command.NewNote)
+        let second = s.active_tab.clone() ?? ""
+        assert second == "Untitled 3.md"
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, first.clone()))?
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, second.clone()))?
+        assert s.tabs.len() == 2
+        let ids: Vec<str> = Vec.new()
+        for note in s.notes {
+            ids.push(note.id.clone())
+        }
+        assert joined(ids) == "Untitled.md"
+        let (open0, active0) = persisted_tabs(s)
+        assert open0.is_empty() && active0.is_none()
+
+        edit(mut s, " \n\t")
+        poll(mut s, 1.0)
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, second.clone()))?
+        assert s.status.is_none()
+
+        edit(mut s, "hello")
+        poll(mut s, 1.5)
+        let path = std.path.join(s.base_dir_resolved, second.clone())
+        assert std.sys.Fs.read_text(path)? == "hello"
+        assert !s.tabs[1].is_dirty()
+        assert s.tabs[1].disk_stamp().is_some()
+        let has_second = false
+        for note in s.notes {
+            if note.id == second {
+                has_second = true
+            }
+        }
+        assert has_second
+        let (open1, active1) = persisted_tabs(s)
+        assert joined(open1) == second
+        assert active1 == .Some(second.clone())
+        assert !poll(mut s, 2.25)
+    }
+}
+
+test "blank draft close and reload leave no artifact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-blank-draft")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.active_tab.clone() ?? ""
+        edit(mut s, "   ")
+        send(mut s, marklight.domain.Command.ReloadThemes)
+        send(mut s, marklight.domain.Command.ReloadNotes)
+        assert s.status.is_none()
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        assert s.status.is_some() && status_kind(s) == marklight.domain.StatusKind.Info
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, id.clone()))?
+        assert load_root(root).tabs.len() == 0
+        assert std.sys.Fs.list(s.base_dir_resolved)?.len() == 0
+        assert on_close_request(mut s)
+    }
+}
+
+test "clearing saved note deletes file and keeps blank draft" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-clear-note")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.active_tab.clone() ?? ""
+        edit(mut s, "saved")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        let path = std.path.join(s.base_dir_resolved, id.clone())
+        assert std.sys.Fs.exists(path.clone())?
+
+        edit(mut s, "  \n")
+        assert poll(mut s, 0.5)
+        assert !std.sys.Fs.exists(path.clone())?
+        assert s.active_tab == .Some(id.clone())
+        assert s.tabs[0].is_draft()
+        assert !s.tabs[0].is_dirty()
+        assert s.notes.is_empty() && visible_notes(s).is_empty()
+        let (open, active) = persisted_tabs(s)
+        assert open.is_empty() && active.is_none()
+
+        std.sys.write_text(path.clone(), "external")?
+        edit(mut s, "local again")
+        poll(mut s, 1.0)
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        assert std.sys.Fs.read_text(path)? == "external"
+        assert s.tabs[0].buffer.text == "local again"
+        assert s.tabs[0].is_dirty()
+    }
+}
+
+test "clearing saved note conflict blocks delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-clear-conflict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.active_tab.clone() ?? ""
+        edit(mut s, "saved")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        let path = std.path.join(s.base_dir_resolved, id)
+
+        edit(mut s, "")
+        std.sys.write_text(path.clone(), "external!")?
+        assert poll(mut s, 1.0)
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+        assert std.sys.Fs.read_text(path.clone())? == "external!"
+        assert s.tabs.len() == 1
+        assert s.tabs[0].disk_stamp().is_some()
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        send(mut s, marklight.domain.Command.CloseActiveTab)
+        assert s.tabs.len() == 1
+        assert std.sys.Fs.read_text(path)? == "external!"
+    }
+}
+
+test "existing blank files are hidden from notes and session restore" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-blank-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let base = s.base_dir_resolved.clone()
+        std.sys.write_text(std.path.join(base.clone(), "empty.md"), "")?
+        std.sys.write_text(std.path.join(base.clone(), "spaces.md"), " \n\t")?
+        std.sys.write_text(std.path.join(base.clone(), "empty-archive.md"), "")?
+        std.sys.write_text(std.path.join(base.clone(), "full.md"), "content")?
+        s.config.open_tabs = ["empty.md", "spaces.md", "full.md"]
+        s.config.active_tab = .Some("empty.md")
+        let _ = s.config.add_archived(marklight.storage.normalize_note_path(base, "empty-archive.md"))
+        marklight.storage.save_config(s.config_path, s.config)?
+
+        let s = load_root(root)
+        assert s.notes.len() == 1
+        assert s.notes[0].id == "full.md"
+        assert s.tabs.len() == 1
+        assert s.tabs[0].id == "full.md"
+        assert s.active_tab == .Some("full.md")
+        assert s.tabs[0].buffer.text == "content"
+        assert s.status.is_none()
+        send(mut s, marklight.domain.Command.SetSidebarFilter(marklight.domain.SidebarFilter.Archived))
+        assert visible_notes(s).is_empty()
+        send(mut s, marklight.domain.Command.SetSidebarFilter(marklight.domain.SidebarFilter.Active))
+        assert visible_notes(s).len() == 1
+        assert load_root(root).tabs.len() == 1
+    }
+}
+
+test "archiving blank draft discards it without archiving" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-discard-draft")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.active_tab.clone() ?? ""
+        edit(mut s, "  ")
+        send(mut s, marklight.domain.Command.ToggleArchiveActive)
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, id.clone()))?
+        assert s.config.archived_files.is_empty()
+        send(mut s, marklight.domain.Command.SetSidebarFilter(marklight.domain.SidebarFilter.Archived))
+        assert visible_notes(s).is_empty()
+        let reloaded = load_root(root)
+        assert reloaded.config.archived_files.is_empty()
+        assert reloaded.notes.is_empty() && reloaded.tabs.is_empty()
+    }
+}
+
+test "rename blank draft stays virtual until text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-rename-draft")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let draft = s.active_tab.clone() ?? ""
+        std.sys.write_text(std.path.join(s.base_dir_resolved, "taken.md"), "")?
+        send(mut s, marklight.domain.Command.StartRenameActive)
+        s.rename_input = marklight.domain.TextBuffer.new("taken")
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert s.overlay == .Rename && s.overlay_error.is_some()
+        assert s.active_tab == .Some(draft.clone())
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, "taken.md"))? == ""
+
+        s.rename_input = marklight.domain.TextBuffer.new("renamed")
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert s.active_tab == .Some("renamed.md")
+        assert s.tabs[active_i(s)].is_draft()
+        assert s.notes.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, "renamed.md"))?
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, draft.clone()))?
+
+        edit(mut s, "content")
+        send(mut s, marklight.domain.Command.SaveActiveNow)
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, "renamed.md"))? == "content"
+        assert visible_notes(s).len() == 1
+    }
+}
+
+test "renaming saved note onto open draft is rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-rename-collision")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        std.sys.write_text(std.path.join(s.base_dir_resolved, "Alpha.md"), "alpha")?
+        send(mut s, marklight.domain.Command.ReloadNotes)
+        send(mut s, marklight.domain.Command.NewNote)
+        let draft = s.active_tab.clone() ?? ""
+        send(mut s, marklight.domain.Command.OpenNote("Alpha.md"))
+        assert s.active_tab == .Some("Alpha.md")
+
+        send(mut s, marklight.domain.Command.StartRenameActive)
+        let stem = marklight.domain.display_title(draft.clone())
+        s.rename_input = marklight.domain.TextBuffer.new(stem)
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert s.overlay == .Rename && s.overlay_error.is_some()
+        assert s.active_tab == .Some("Alpha.md")
+        let alpha_tabs: u64 = 0
+        let draft_tabs: u64 = 0
+        for tab in s.tabs {
+            if tab.id == "Alpha.md" {
+                alpha_tabs += 1
+            }
+            if tab.id == draft {
+                draft_tabs += 1
+            }
+        }
+        assert alpha_tabs == 1 && draft_tabs == 1
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, "Alpha.md"))? == "alpha"
+
+        s.rename_input = marklight.domain.TextBuffer.new("Beta")
+        send(mut s, marklight.domain.Command.CommitRename)
+        assert s.active_tab == .Some("Beta.md")
+        assert std.sys.Fs.exists(std.path.join(s.base_dir_resolved, "Beta.md"))?
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, "Alpha.md"))?
+        assert s.tabs.len() == 2
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, draft.clone()))?
+    }
+}
+
+test "blank draft quit and folder switch discard cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-blank-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        let id = s.active_tab.clone() ?? ""
+        edit(mut s, " \n")
+        assert on_close_request(mut s)
+        assert s.status.is_none()
+        assert !std.sys.Fs.exists(std.path.join(s.base_dir_resolved, id.clone()))?
+
+        let next = std.path.join(root, "next")
+        std.sys.Fs.make_dir_all(next.clone())?
+        std.sys.write_text(std.path.join(next.clone(), "kept.md"), "kept")?
+        send(mut s, marklight.domain.Command.ApplyBaseDir(next.clone()))
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        assert !std.sys.Fs.exists(std.path.join(next.clone(), id.clone()))?
+        assert s.notes.len() == 1
+
+        send(mut s, marklight.domain.Command.NewNote)
+        let draft = s.active_tab.clone() ?? ""
+        send(mut s, marklight.domain.Command.ApplyBaseDir(std.path.join(root, "notes")))
+        assert s.tabs.is_empty() && s.active_tab.is_none()
+        assert !std.sys.Fs.exists(std.path.join(next.clone(), draft.clone()))?
+        assert std.sys.Fs.list(next)?.len() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional coverage: task checkbox/enter, links, saving, settings defaults
+// ---------------------------------------------------------------------------
+
+test "task checkbox toggles through the command dispatcher" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-task-checkbox")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "- [ ] task")
+        let before_rev = s.tabs[0].revision
+        send(mut s, marklight.domain.Command.ToggleTaskCheckbox { marker_offset: 2, checked: true })
+        assert s.tabs[0].buffer.text == "- [x] task"
+        assert s.tabs[0].revision == before_rev + 1
+        assert s.tabs[0].is_dirty()
+        send(mut s, marklight.domain.Command.ToggleTaskCheckbox { marker_offset: 2, checked: false })
+        assert s.tabs[0].buffer.text == "- [ ] task"
+
+        s.tabs[0].archived = true
+        let rev = s.tabs[0].revision
+        send(mut s, marklight.domain.Command.ToggleTaskCheckbox { marker_offset: 2, checked: true })
+        assert s.tabs[0].buffer.text == "- [ ] task"
+        assert s.tabs[0].revision == rev
+        assert status_text(s) == "Restore archived note to edit"
+    }
+}
+
+test "task enter continues checklist lines and respects read mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-task-enter")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "- [ ] one")
+        let end = s.tabs[0].buffer.text.len
+        s.tabs[0].buffer.set_selection(end, end)
+        s.tabs[0].mode = marklight.domain.ViewMode.Preview
+        assert marklight.app.apply_task_enter(mut s)
+        assert s.tabs[0].buffer.text == "- [ ] one\n- [ ] "
+        assert s.tabs[0].is_dirty()
+        assert marklight.app.apply_task_enter(mut s)
+        assert s.tabs[0].buffer.text == "- [ ] one\n"
+        s.tabs[0].mode = marklight.domain.ViewMode.Read
+        s.tabs[0].buffer.set_selection(0, 0)
+        assert !marklight.app.apply_task_enter(mut s)
+        s.tabs[0].mode = marklight.domain.ViewMode.Raw
+        edit(mut s, "plain")
+        let end2 = s.tabs[0].buffer.text.len
+        s.tabs[0].buffer.set_selection(end2, end2)
+        assert !marklight.app.apply_task_enter(mut s)
+    }
+}
+
+test "open link rejects unsupported schemes and accepts http" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.OpenLink("https://example.org"))
+        assert s.status.is_none()
+        send(mut s, marklight.domain.Command.OpenLink("http://example.org"))
+        assert s.status.is_none()
+        send(mut s, marklight.domain.Command.OpenLink("javascript:alert(1)"))
+        assert status_text(s) == "Unsupported link: javascript:alert(1)"
+        send(mut s, marklight.domain.Command.DismissStatus)
+        assert s.status.is_none()
+    }
+}
+
+test "settings and sidebar persistence commands update config" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-settings-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        let initial = s.config.sidebar_collapsed
+        send(mut s, marklight.domain.Command.ToggleSidebar)
+        assert s.config.sidebar_collapsed == !initial
+        assert load_root(root).config.sidebar_collapsed == !initial
+        send(mut s, marklight.domain.Command.SetDefaultMode(marklight.domain.ViewMode.Raw))
+        assert load_root(root).config.default_mode == marklight.domain.ViewMode.Raw
+        send(mut s, marklight.domain.Command.OpenSettings)
+        send(mut s, marklight.domain.Command.CancelOverlay)
+        assert s.overlay == .None && s.overlay_error.is_none()
+        send(mut s, marklight.domain.Command.ToggleSettings)
+        assert s.overlay == .Settings
+        send(mut s, marklight.domain.Command.ToggleSettings)
+        assert s.overlay == .None
+    }
+}
+
+test "flush all dirty saves every tab and reports failures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-flush-all")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "one")
+        let first = s.active_tab.clone() ?? ""
+        send(mut s, marklight.domain.Command.NewNote)
+        edit(mut s, "two")
+        let second = s.active_tab.clone() ?? ""
+        assert marklight.app.flush_all_dirty(mut s)
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, first.clone()))? == "one"
+        assert std.sys.Fs.read_text(std.path.join(s.base_dir_resolved, second.clone()))? == "two"
+        assert s.notes.len() == 2
+
+        edit(mut s, "conflict")
+        let path = std.path.join(s.base_dir_resolved, second)
+        std.sys.write_text(path, "external")?
+        assert !marklight.app.flush_all_dirty(mut s)
+        assert status_kind(s) == marklight.domain.StatusKind.Error
+    }
+}
+
+test "active tab edit helper clamps selection and marks edited" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app-edit-helper")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        write_default_config(root)?
+        let s = load_root(root)
+        send(mut s, marklight.domain.Command.NewNote)
+        marklight.app.active_tab_mut_edit(mut s, "hello", 99, 2)
+        assert s.tabs[0].buffer.text == "hello"
+        assert s.tabs[0].buffer.selection_range() == marklight.domain.ByteRange { start: 2, end: 5 }
+        assert s.tabs[0].is_dirty()
+    }
+}

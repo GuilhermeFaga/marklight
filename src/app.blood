@@ -1,0 +1,1164 @@
+/// Application state machine for Marklight: initialization, theme/Omarchy
+/// discovery, tab residency, autosave debounce, command dispatch and session
+/// persistence. Mirrors the Rust reference `src/app/mod.rs`.
+namespace marklight.app
+
+// ---------------------------------------------------------------------------
+// Small state helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_error(mut state: marklight.domain.AppState, text: str) {
+    state.status = .Some(marklight.domain.StatusMessage.error(text))
+}
+
+priv fn set_theme_error(mut state: marklight.domain.AppState, text: str) {
+    state.status = .Some(marklight.domain.StatusMessage.theme_error(text))
+}
+
+priv fn clear_theme_error(mut state: marklight.domain.AppState) {
+    if state.status is .Some(message) {
+        if message.kind == marklight.domain.StatusKind.ThemeError {
+            state.status = .None
+        }
+    }
+}
+
+priv fn info(mut state: marklight.domain.AppState, text: str) {
+    state.status = .Some(marklight.domain.StatusMessage.info(text, state.clock_secs + 3.0))
+}
+
+priv fn tab_index(state: marklight.domain.AppState, id: str) -> Option<u64> {
+    let i: u64 = 0
+    for tab in state.tabs {
+        if tab.id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn active_index(state: marklight.domain.AppState) -> Option<u64> {
+    let id = state.active_tab ?? return .None
+    tab_index(state, id)
+}
+
+priv fn note_key(state: marklight.domain.AppState, id: str) -> str {
+    marklight.storage.normalize_note_path(state.base_dir_resolved, id)
+}
+
+// ---------------------------------------------------------------------------
+// Initialization
+// ---------------------------------------------------------------------------
+
+priv struct Discovered {
+    themes: Vec<marklight.domain.ThemeDefinition>,
+    theme: marklight.domain.ThemeDefinition,
+    omarchy: Option<marklight.domain.OmarchySnapshot>,
+    errors: Vec<str>,
+}
+
+priv fn discover(
+    themes_dir: str,
+    config: marklight.domain.AppConfig,
+    omarchy_paths: marklight.domain.OmarchyPaths,
+    previous_omarchy: Option<marklight.domain.OmarchySnapshot>,
+) -> Discovered needs { std.sys.Fs } {
+    let discovery = marklight.themes.discover_themes(themes_dir)
+    let theme_list: Vec<marklight.domain.ThemeDefinition> = discovery.themes
+    let errors: Vec<str> = discovery.errors
+    let follow: bool = config.follows_omarchy()
+    let collision: bool = false
+    for theme in theme_list {
+        if theme.id == marklight.domain.OMARCHY_THEME_ID {
+            collision = true
+            break
+        }
+    }
+    let omarchy_theme: Option<marklight.domain.OmarchySnapshot> = .None
+    if !collision {
+        match marklight.themes.discover_omarchy(omarchy_paths) {
+            .Absent => {}
+            .Ready { snapshot } => {
+                omarchy_theme = .Some(snapshot)
+            }
+            .Failed { message } => {
+                if follow {
+                    errors.push(message)
+                    omarchy_theme = previous_omarchy.clone()
+                }
+            }
+        }
+        if omarchy_theme is .Some(omarchy) {
+            theme_list.push(omarchy.definition.clone())
+        }
+    }
+    let desired: str = if !collision && follow && omarchy_theme.is_some() {
+        marklight.domain.OMARCHY_THEME_ID
+    } else if !collision && follow && config.theme == marklight.domain.OMARCHY_THEME_ID {
+        marklight.domain.DEFAULT_THEME_ID
+    } else {
+        config.theme.clone()
+    }
+    let theme = marklight.themes.resolve_theme(theme_list, desired.clone())
+    if theme.id != desired && desired != marklight.domain.OMARCHY_THEME_ID {
+        errors.push("Theme ${desired} not found; using ${theme.name}")
+    }
+    Discovered { themes: theme_list, theme: theme, omarchy: omarchy_theme, errors: errors }
+}
+
+priv fn refresh_palette(mut state: marklight.domain.AppState) {
+    let style: Option<marklight.domain.OmarchyStyle> = match state.omarchy_snapshot {
+        .Some(snapshot) => if snapshot.definition.id == state.theme.id {
+            .Some(snapshot.style)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    let colors = marklight.themes.compute_colors_for(state.theme.clone(), state.omarchy_snapshot.clone())
+    let kit = marklight.themes.build_kit_metrics(colors, style)
+    state.theme_colors = colors
+    state.kit_metrics = kit
+    state.omarchy_style = style
+}
+
+pub fn initial_state() -> marklight.domain.AppState needs { std.sys.Env, std.sys.Fs } {
+    init_with_paths(
+        marklight.storage.default_config_path(),
+        marklight.storage.default_themes_dir(),
+    )
+}
+
+pub fn init_with_paths(config_path: str, themes_dir: str) -> marklight.domain.AppState needs { std.sys.Env, std.sys.Fs } {
+    let paths = marklight.themes.default_omarchy_paths()
+    init_with_paths_and_omarchy(config_path, themes_dir, paths)
+}
+
+pub fn init_with_paths_and_omarchy(
+    config_path: str,
+    themes_dir: str,
+    omarchy_paths: marklight.domain.OmarchyPaths,
+) -> marklight.domain.AppState needs { std.sys.Env, std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let unrelated_error: bool = false
+    let config: marklight.domain.AppConfig = try {
+        marklight.storage.load_config(config_path)?
+    } catch {
+        e => {
+            errors.push(e.message())
+            unrelated_error = true
+            marklight.domain.default_config()
+        }
+    }
+    let resolved_base_dir: str = marklight.storage.expand_tilde(config.base_dir.clone())
+    let notes: Vec<marklight.domain.NoteEntry> = try {
+        marklight.storage.ensure_base_dir(resolved_base_dir)?
+        marklight.storage.scan_notes(resolved_base_dir, config.archived_files.clone())?
+    } catch {
+        e => {
+            errors.push(e.message())
+            unrelated_error = true
+            Vec.new()
+        }
+    }
+    let discovered = discover(themes_dir, config, omarchy_paths.clone(), .None)
+    for message in discovered.errors {
+        errors.push(message.clone())
+    }
+
+    let state = marklight.domain.AppState.new()
+    state.config_path = config_path.clone()
+    state.themes_dir = themes_dir.clone()
+    state.config = config
+    state.base_dir_resolved = resolved_base_dir
+    state.notes = notes
+    state.themes = discovered.themes
+    state.theme = discovered.theme
+    state.omarchy_snapshot = discovered.omarchy
+    state.omarchy_paths_override = .Some(omarchy_paths.clone())
+    state.overlay = .None
+    state.status = .None
+    refresh_palette(mut state)
+
+    // Restore previously open tabs as unloaded entries, deduplicated and in order.
+    let restoring: Vec<str> = state.config.open_tabs.clone()
+    state.config.open_tabs = Vec.new()
+    for id in restoring {
+        let known: bool = false
+        for note in state.notes {
+            if note.id == id {
+                known = true
+                break
+            }
+        }
+        if known && tab_index(state, id).is_none() {
+            let _ = try load_tab(mut state, id, false)
+        }
+    }
+
+    let preferred: Option<str> = match state.config.active_tab.clone() {
+        .Some(id) => if tab_index(state, id).is_some() { .Some(id) } else { .None },
+        .None => .None,
+    }
+    state.config.active_tab = .None
+    state.active_tab = .None
+    let candidates: Vec<str> = Vec.new()
+    if preferred is .Some(pref) {
+        candidates.push(pref)
+    }
+    for tab in state.tabs {
+        let present: bool = false
+        for existing in candidates {
+            if existing == tab.id {
+                present = true
+                break
+            }
+        }
+        if !present {
+            candidates.push(tab.id.clone())
+        }
+    }
+    for id in candidates {
+        let ok: bool = try {
+            ensure_tab_loaded(mut state, id)?
+            true
+        } catch {
+            e => {
+                let idx = tab_index(state, id)
+                if idx is .Some(i) {
+                    let _ = try state.tabs.remove(i)
+                }
+                errors.push(e.message())
+                unrelated_error = true
+                false
+            }
+        }
+        if ok {
+            state.active_tab = .Some(id.clone())
+            break
+        }
+    }
+
+    sync_session(mut state)
+    if unrelated_error {
+        set_error(mut state, std.text.join(errors, "; "))
+    } else if !errors.is_empty() {
+        set_theme_error(mut state, std.text.join(errors, "; "))
+    }
+    state
+}
+
+// ---------------------------------------------------------------------------
+// Residency, session and persistence helpers
+// ---------------------------------------------------------------------------
+
+priv fn load_tab(mut state: marklight.domain.AppState, id: str, ignore_existing: bool) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let _ = ignore_existing
+    if tab_index(state, id) is .Some(_) {
+        return
+    }
+    let disk = marklight.storage.stat_note(state.base_dir_resolved, id)?
+    let archived: bool = state.config.archived_files.contains(note_key(state, id))
+    state.tabs.push(marklight.domain.TabState.unloaded(
+        id.clone(),
+        state.config.default_mode,
+        disk,
+        archived,
+    ))
+}
+
+pub fn sync_session(mut state: marklight.domain.AppState) {
+    let open: Vec<str> = Vec.new()
+    for tab in state.tabs {
+        if tab.persists_in_session() {
+            open.push(tab.id.clone())
+        }
+    }
+    state.config.open_tabs = open
+    state.config.active_tab = .None
+    if state.active_tab is .Some(id) {
+        let idx = tab_index(state, id)
+        if idx is .Some(i) {
+            if state.tabs[i].persists_in_session() {
+                state.config.active_tab = .Some(id.clone())
+            }
+        }
+    }
+}
+
+priv fn persist(mut state: marklight.domain.AppState) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    sync_session(mut state)
+    marklight.storage.save_config(state.config_path, state.config)?
+}
+
+priv fn rescan(mut state: marklight.domain.AppState) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    state.notes = marklight.storage.scan_notes(state.base_dir_resolved, state.config.archived_files.clone())?
+}
+
+priv fn ensure_tab_loaded(mut state: marklight.domain.AppState, id: str) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let idx = tab_index(state, id)
+    if idx is .None {
+        return
+    }
+    let .Some(i) = idx else { return }
+    if state.tabs[i].is_loaded() {
+        return
+    }
+    let loaded = marklight.storage.load_note(state.base_dir_resolved, id)?
+    state.tabs[i].buffer = marklight.domain.TextBuffer.new(loaded.content)
+    state.tabs[i].backing = marklight.domain.TabBacking.Loaded { stamp: loaded.stamp }
+}
+
+priv fn select(mut state: marklight.domain.AppState, id: str) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    if tab_index(state, id) is .None {
+        return
+    }
+    // Read the new tab first so a failure leaves the current one untouched.
+    ensure_tab_loaded(mut state, id)?
+    if state.active_tab is .Some(prev_id) {
+        if prev_id != id {
+            let prev_idx = tab_index(state, prev_id)
+            if prev_idx is .Some(pi) {
+                let dirty = state.tabs[pi].is_dirty()
+                let history = state.tabs[pi].buffer.has_history()
+                let big = state.tabs[pi].buffer.text.len() > 8192
+                if !dirty && (!history || big) {
+                    state.tabs[pi].unload()
+                }
+            }
+        }
+    }
+    state.active_tab = .Some(id.clone())
+    persist(mut state)?
+}
+
+priv fn remove_tab(mut state: marklight.domain.AppState, i: u64) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let id: str = state.tabs[i].id.clone()
+    save_tab_by_id(mut state, id)?
+    let _ = try state.tabs.remove(i)
+    if state.active_tab is .Some(active_id) {
+        if active_id == id {
+            state.active_tab = .None
+            let next_idx: u64 = i
+            while !state.tabs.is_empty() {
+                let len = state.tabs.len()
+                let idx = if next_idx < len - 1 { next_idx } else { len - 1 }
+                let next_id: str = state.tabs[idx].id.clone()
+                let ok: bool = try {
+                    ensure_tab_loaded(mut state, next_id)?
+                    true
+                } catch {
+                    e => {
+                        let _ = try state.tabs.remove(idx)
+                        set_error(mut state, e.message())
+                        false
+                    }
+                }
+                if ok {
+                    state.active_tab = .Some(next_id)
+                    break
+                }
+            }
+        }
+    }
+    if state.active_tab is .None {
+        state.retained_image_paths.clear()
+    }
+}
+
+priv fn close_tab(mut state: marklight.domain.AppState, id: str) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let idx = tab_index(state, id)
+    if idx is .Some(i) {
+        remove_tab(mut state, i)?
+        persist(mut state)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flushing and autosave
+// ---------------------------------------------------------------------------
+
+// mode: 0 = every dirty tab, 1 = dirty tab with id, 2 = debounced dirty tabs.
+priv fn flush_matching(
+    mut state: marklight.domain.AppState,
+    mode: u64,
+    id: str,
+    clock: f64,
+) -> bool needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let base_dir: str = state.base_dir_resolved.clone()
+    let saved: bool = false
+    let session_changed: bool = false
+    let first_err: Option<marklight.storage.StorageError> = .None
+    let i: u64 = 0
+    let count = state.tabs.len()
+    while i < count {
+        let dirty = state.tabs[i].is_dirty()
+        let include: bool = if mode == 0 {
+            true
+        } else if mode == 1 {
+            state.tabs[i].id == id
+        } else {
+            match state.tabs[i].dirty_since {
+                .Some(since) => clock - since >= marklight.domain.AUTOSAVE_DEBOUNCE_SECS,
+                .None => false,
+            }
+        }
+        if !dirty || !include {
+            i += 1
+            continue
+        }
+        state.tabs[i].dirty_since = .None
+        let tab_id: str = state.tabs[i].id.clone()
+        let blank: bool = state.tabs[i].is_blank()
+        let wrote: bool = false
+        let changed: bool = false
+        let failed: Option<marklight.storage.StorageError> = try {
+            match state.tabs[i].backing {
+                .Draft => {
+                    if !blank {
+                        let text: str = state.tabs[i].buffer.text.clone()
+                        let stamp = marklight.storage.create_note_exclusive(base_dir, tab_id, text)?
+                        state.tabs[i].backing = marklight.domain.TabBacking.Loaded { stamp: stamp }
+                        wrote = true
+                        changed = true
+                    }
+                }
+                .Loaded { stamp } => {
+                    if blank {
+                        marklight.storage.delete_note(base_dir, tab_id, .Some(stamp))?
+                        state.tabs[i].backing = marklight.domain.TabBacking.Draft
+                        wrote = true
+                        changed = true
+                    } else {
+                        let text: str = state.tabs[i].buffer.text.clone()
+                        let new_stamp = marklight.storage.save_note(base_dir, tab_id, text, .Some(stamp))?
+                        state.tabs[i].backing = marklight.domain.TabBacking.Loaded { stamp: new_stamp }
+                        wrote = true
+                    }
+                }
+                .Unloaded { .. } => {}
+            }
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        if failed is .Some(e) {
+            if first_err is .None {
+                first_err = .Some(e)
+            }
+        } else {
+            state.tabs[i].saved_revision = state.tabs[i].revision
+            if wrote {
+                saved = true
+            }
+            if changed {
+                session_changed = true
+            }
+        }
+        i += 1
+    }
+    if session_changed {
+        persist(mut state)?
+    }
+    if saved {
+        rescan(mut state)?
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+    saved
+}
+
+priv fn save_tab_by_id(mut state: marklight.domain.AppState, id: str) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let _ = flush_matching(mut state, 1, id, 0.0)?
+}
+
+pub fn flush_all_dirty(mut state: marklight.domain.AppState) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = flush_matching(mut state, 0, "", 0.0)?
+        true
+    } catch {
+        e => {
+            set_error(mut state, e.message())
+            false
+        }
+    }
+}
+
+pub fn poll(mut state: marklight.domain.AppState, clock_secs: f64) -> bool needs { std.sys.Fs } {
+    state.clock_secs = clock_secs
+    let expired: bool = false
+    if state.status is .Some(message) {
+        expired = marklight.domain.StatusMessage.is_expired(message, clock_secs)
+        if expired {
+            state.status = .None
+        }
+    }
+    try {
+        let saved = flush_matching(mut state, 2, "", clock_secs)?
+        expired || saved
+    } catch {
+        e => {
+            set_error(mut state, e.message())
+            true
+        }
+    }
+}
+
+pub fn on_close_request(mut state: marklight.domain.AppState) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = flush_matching(mut state, 0, "", 0.0)?
+        true
+    } catch {
+        e => {
+            set_error(mut state, "Unsaved changes could not be saved: ${e.message()}")
+            false
+        }
+    }
+}
+
+priv fn paste_target_index(mut state: marklight.domain.AppState) -> Option<u64> {
+    let idx = active_index(state)
+    if idx is .None {
+        info(mut state, "Open a note first")
+        return .None
+    }
+    let .Some(i) = idx else { return .None }
+    if state.tabs[i].archived {
+        info(mut state, "Restore archived note to edit")
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn insert_markdown_at_caret(mut state: marklight.domain.AppState, snippet: str) -> bool {
+    let idx = paste_target_index(mut state)
+    if idx is .None {
+        return false
+    }
+    let .Some(i) = idx else { return false }
+    let now = state.clock_secs
+    let range = state.tabs[i].buffer.selection_range()
+    let start = state.tabs[i].buffer.text.floor_char_boundary(range.start)
+    let end = state.tabs[i].buffer.text.floor_char_boundary(range.end)
+    state.tabs[i].buffer.replace_range(start, end, snippet)
+    let pos = start + snippet.len
+    state.tabs[i].buffer.set_selection(pos, pos)
+    state.tabs[i].revision += 1
+    state.tabs[i].dirty_since = .Some(now)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Rename and archive helpers
+// ---------------------------------------------------------------------------
+
+priv fn start_rename(mut state: marklight.domain.AppState, target: str) {
+    let stem: str = marklight.domain.display_title(target.clone())
+    let input = marklight.domain.TextBuffer.new(stem.clone())
+    input.set_selection(0, stem.len)
+    state.overlay = .Rename
+    state.rename_target = .Some(target.clone())
+    state.rename_input = input
+    state.overlay_error = .None
+}
+
+priv fn commit_rename(mut state: marklight.domain.AppState) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    if !(state.overlay is .Rename) {
+        return
+    }
+    let .Some(target) = state.rename_target.clone() else { return }
+    let name: str = state.rename_input.text.clone()
+    save_tab_by_id(mut state, target.clone())?
+    let id: str = marklight.storage.validate_note_name(name.clone())?
+    if id != target {
+        if tab_index(state, id) is .Some(_) {
+            fail marklight.storage.StorageError.AlreadyExists { id: id }
+        }
+    }
+    let final_id: str = id.clone()
+    let old_key: str = note_key(state, target.clone())
+    let new_key: str = note_key(state, id)
+    let target_is_draft: bool = false
+    if tab_index(state, target) is .Some(t) {
+        if state.tabs[t].is_draft() {
+            target_is_draft = true
+        }
+    }
+    if target_is_draft {
+        if final_id != target {
+            let destination = std.path.join(state.base_dir_resolved, final_id)
+            let present: bool = try {
+                let _ = std.sys.Fs.lstat(destination)?
+                true
+            } catch {
+                e => false
+            }
+            if present {
+                fail marklight.storage.StorageError.AlreadyExists { id: final_id.clone() }
+            }
+        }
+    } else {
+        let result = marklight.storage.rename_note(state.base_dir_resolved, target, name)?
+        final_id = result.new_id
+        old_key = result.old_path
+        new_key = result.new_path
+    }
+    if tab_index(state, target) is .Some(t) {
+        state.tabs[t].id = final_id.clone()
+    }
+    if state.active_tab is .Some(active) {
+        if active == target {
+            state.active_tab = .Some(final_id.clone())
+        }
+    }
+    if state.config.remove_archived(old_key) {
+        let _ = state.config.add_archived(new_key)
+    }
+    state.overlay = .None
+    state.overlay_error = .None
+    persist(mut state)?
+    rescan(mut state)?
+}
+
+priv fn set_archived(mut state: marklight.domain.AppState, id: str, archived: bool) needs { std.sys.Fs } fails { marklight.storage.StorageError } {
+    let key: str = note_key(state, id)
+    let action: str = ""
+    if archived {
+        let archived_note: bool = false
+        if tab_index(state, id) is .Some(i) {
+            save_tab_by_id(mut state, id)?
+            archived_note = state.tabs[i].persists_in_session()
+            remove_tab(mut state, i)?
+        } else {
+            for note in state.notes {
+                if note.id == id {
+                    archived_note = true
+                    break
+                }
+            }
+        }
+        if archived_note {
+            let _ = state.config.add_archived(key)
+            action = "Archived"
+        } else {
+            action = "Discarded blank draft"
+        }
+    } else {
+        let _ = state.config.remove_archived(key)
+        if tab_index(state, id) is .Some(i) {
+            state.tabs[i].archived = false
+            state.tabs[i].mode = state.config.default_mode
+        }
+        action = "Restored"
+    }
+    persist(mut state)?
+    rescan(mut state)?
+    info(mut state, "${action} ${marklight.domain.display_title(id.clone())}")
+}
+
+priv fn apply_folder(mut state: marklight.domain.AppState, path: str) needs { std.sys.Env, std.sys.Fs } fails { marklight.storage.StorageError } {
+    let _ = flush_matching(mut state, 0, "", 0.0)?
+    let dir: str = marklight.storage.expand_tilde(path)
+    marklight.storage.ensure_base_dir(dir)?
+    let notes = marklight.storage.scan_notes(dir.clone(), state.config.archived_files.clone())?
+    state.config.base_dir = path.clone()
+    state.base_dir_resolved = dir
+    state.notes = notes
+    state.tabs.clear()
+    state.active_tab = .None
+    state.retained_image_paths.clear()
+    state.overlay = .None
+    state.overlay_error = .None
+    persist(mut state)?
+}
+
+priv fn omarchy_paths_for(state: marklight.domain.AppState) -> marklight.domain.OmarchyPaths needs { std.sys.Env, std.sys.Fs } {
+    match state.omarchy_paths_override.clone() {
+        .Some(paths) => paths,
+        .None => marklight.themes.default_omarchy_paths(),
+    }
+}
+
+priv fn reload_themes(mut state: marklight.domain.AppState) needs { std.sys.Env, std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let discovered = discover(
+        state.themes_dir,
+        state.config,
+        omarchy_paths_for(state),
+        state.omarchy_snapshot.clone(),
+    )
+    for message in discovered.errors {
+        errors.push(message.clone())
+    }
+    state.themes = discovered.themes
+    state.theme = discovered.theme
+    state.omarchy_snapshot = discovered.omarchy
+    refresh_palette(mut state)
+    if !errors.is_empty() {
+        set_theme_error(mut state, std.text.join(errors, "; "))
+    } else {
+        clear_theme_error(mut state)
+    }
+}
+
+priv fn reload_notes(mut state: marklight.domain.AppState) needs { std.sys.Env, std.sys.Fs } fails { marklight.storage.StorageError } {
+    reload_themes(mut state)
+    rescan(mut state)?
+    let active = active_index(state)
+    if active is .Some(i) {
+        let loaded_backing: bool = match state.tabs[i].backing {
+            .Loaded { .. } => true,
+            _ => false,
+        }
+        if !state.tabs[i].is_dirty() && loaded_backing {
+            let id: str = state.tabs[i].id.clone()
+            let loaded = marklight.storage.load_note(state.base_dir_resolved, id)?
+            if loaded.content != state.tabs[i].buffer.text {
+                state.tabs[i].buffer = marklight.domain.TextBuffer.new(loaded.content)
+                state.tabs[i].revision += 1
+                state.tabs[i].saved_revision = state.tabs[i].revision
+            }
+            state.tabs[i].backing = marklight.domain.TabBacking.Loaded { stamp: loaded.stamp }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+pub fn dispatch(mut state: marklight.domain.AppState, move cmd: marklight.domain.Command) needs { std.sys.Env, std.sys.Fs } {
+    let rename: bool = match cmd {
+        marklight.domain.Command.CommitRename => true,
+        _ => false,
+    }
+    let folder: bool = match cmd {
+        marklight.domain.Command.ApplyBaseDir(_) => true,
+        marklight.domain.Command.ApplyBaseDirFromInput => true,
+        _ => false,
+    }
+    let outcome: Result<(), marklight.storage.StorageError> = try {
+        execute(mut state, cmd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match outcome {
+        .Ok(()) => {}
+        .Err(e) => {
+            let message: str = e.message()
+            if rename {
+                if state.overlay is .Rename {
+                    state.overlay_error = .Some(message.clone())
+                }
+            } else if folder {
+                if state.overlay is .Settings {
+                    state.overlay_error = .Some(message.clone())
+                }
+            }
+            set_error(mut state, message)
+        }
+    }
+}
+
+priv fn execute(mut state: marklight.domain.AppState, move cmd: marklight.domain.Command) needs { std.sys.Env, std.sys.Fs } fails { marklight.storage.StorageError } {
+    match cmd {
+        .ToggleSidebar => {
+            state.config.sidebar_collapsed = !state.config.sidebar_collapsed
+            persist(mut state)?
+        }
+        .SetSidebarFilter(f) => state.sidebar_filter = f
+        .OpenNote(id) => {
+            load_tab(mut state, id, false)?
+            select(mut state, id)?
+        }
+        .NewNote => {
+            let reserved: Vec<str> = Vec.new()
+            for tab in state.tabs {
+                reserved.push(tab.id.clone())
+            }
+            let id: str = marklight.storage.next_untitled_id(state.base_dir_resolved, reserved)
+            let key: str = note_key(state, id.clone())
+            let _ = state.config.remove_archived(key)
+            state.tabs.push(marklight.domain.TabState.draft(id.clone(), state.config.default_mode))
+            state.sidebar_filter = .Active
+            select(mut state, id)?
+        }
+        .SelectTab(id) => select(mut state, id)?
+        .SelectTabIndex(idx) => {
+            let picked: Option<str> = if idx == std.u64.MAX {
+                let n = state.tabs.len()
+                if n > 0 { .Some(state.tabs[n - 1].id.clone()) } else { .None }
+            } else if idx < state.tabs.len() {
+                .Some(state.tabs[idx].id.clone())
+            } else {
+                .None
+            }
+            if picked is .Some(id) {
+                select(mut state, id)?
+            }
+        }
+        .NextTab => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                let n = state.tabs.len()
+                let next = (i + 1) % n
+                let id: str = state.tabs[next].id.clone()
+                select(mut state, id)?
+            }
+        }
+        .PrevTab => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                let n = state.tabs.len()
+                let next = (i + n - 1) % n
+                let id: str = state.tabs[next].id.clone()
+                select(mut state, id)?
+            }
+        }
+        .CloseTab(id) => close_tab(mut state, id)?
+        .CloseActiveTab => {
+            if state.active_tab is .Some(id) {
+                close_tab(mut state, id.clone())?
+            }
+        }
+        .SetMode(mode) => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                if state.tabs[i].archived && mode != marklight.domain.ViewMode.Read {
+                    info(mut state, "Restore archived note to edit")
+                } else {
+                    state.tabs[i].mode = mode
+                }
+            }
+        }
+        .CycleMode => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                let mode = state.tabs[i].mode.next()
+                if state.tabs[i].archived && mode != marklight.domain.ViewMode.Read {
+                    info(mut state, "Restore archived note to edit")
+                } else {
+                    state.tabs[i].mode = mode
+                }
+            }
+        }
+        .ArchiveNote(id) => set_archived(mut state, id, true)?
+        .RestoreNote(id) => set_archived(mut state, id, false)?
+        .ToggleArchiveActive => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                let id: str = state.tabs[i].id.clone()
+                let archived: bool = state.tabs[i].archived
+                set_archived(mut state, id, !archived)?
+            }
+        }
+        .StartRename(id) => start_rename(mut state, id)
+        .StartRenameActive => {
+            let active = active_index(state)
+            if active is .Some(i) {
+                let id: str = state.tabs[i].id.clone()
+                start_rename(mut state, id)
+            }
+        }
+        .CommitRename => commit_rename(mut state)?
+        .CancelOverlay => {
+            state.overlay = .None
+            state.overlay_error = .None
+        }
+        .SaveActiveNow => {
+            if state.active_tab is .Some(id) {
+                save_tab_by_id(mut state, id.clone())?
+                info(mut state, "Saved")
+            }
+        }
+        .MarkActiveEdited => {
+            let now = state.clock_secs
+            let active = active_index(state)
+            if active is .Some(i) {
+                if !state.tabs[i].archived {
+                    state.tabs[i].revision += 1
+                    state.tabs[i].dirty_since = .Some(now)
+                }
+            }
+        }
+        .ToggleTaskCheckbox { marker_offset, checked } => {
+            let now = state.clock_secs
+            let active = active_index(state)
+            if active is .None {
+                return
+            }
+            let .Some(i) = active else { return }
+            if state.tabs[i].archived {
+                info(mut state, "Restore archived note to edit")
+                return
+            }
+            let text: str = state.tabs[i].buffer.text.clone()
+            match marklight.markdown.toggle_task_checkbox(text, marker_offset, checked) {
+                .Some(updated) => {
+                    state.tabs[i].buffer.text = updated
+                    state.tabs[i].buffer.cursor_start = marklight.domain.TextBuffer.clamp_pos(state.tabs[i].buffer.text, state.tabs[i].buffer.cursor_start)
+                    state.tabs[i].buffer.cursor_end = marklight.domain.TextBuffer.clamp_pos(state.tabs[i].buffer.text, state.tabs[i].buffer.cursor_end)
+                    state.tabs[i].revision += 1
+                    state.tabs[i].dirty_since = .Some(now)
+                }
+                .None => {}
+            }
+        }
+        .OpenLink(url) => {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                // Headless dispatch accepts external links without spawning a process.
+            } else {
+                info(mut state, "Unsupported link: ${url}")
+            }
+        }
+        .PasteImage { png } => {
+            if paste_target_index(mut state) is .None {
+                return
+            }
+            let unix_secs: i64 = state.clock_secs.to_i64()
+            let rel: str = marklight.storage.save_pasted_image(state.base_dir_resolved, png, unix_secs)?
+            let dest: str = marklight.storage.format_markdown_destination(rel)
+            if insert_markdown_at_caret(mut state, "![](${dest})") {
+                info(mut state, "Pasted image")
+            }
+        }
+        .PasteFiles(paths) => {
+            if paths.is_empty() {
+                return
+            }
+            if paste_target_index(mut state) is .None {
+                return
+            }
+            let snippets: Vec<str> = Vec.new()
+            let first_err: Option<marklight.storage.StorageError> = .None
+            for path in paths {
+                let imported = try {
+                    marklight.storage.import_attachment_file(state.base_dir_resolved, path)?
+                } catch {
+                    e => {
+                        if first_err is .None {
+                            first_err = .Some(e)
+                        }
+                        continue
+                    }
+                }
+                let rel: str = imported.rel_path
+                let is_image: bool = imported.is_image
+                let dest: str = marklight.storage.format_markdown_destination(rel.clone())
+                let raw_label: str = if is_image {
+                    file_stem(rel)
+                } else {
+                    file_name(rel)
+                }
+                let label: str = raw_label.replace("[", "\\[").replace("]", "\\]")
+                let prefix: str = if is_image { "!" } else { "" }
+                snippets.push("${prefix}[${label}](${dest})")
+            }
+            let count: u64 = snippets.len()
+            if count == 0 {
+                if first_err is .Some(e) {
+                    fail e
+                }
+                return
+            }
+            if insert_markdown_at_caret(mut state, std.text.join(snippets, "\n")) {
+                if first_err is .Some(e) {
+                    set_error(mut state, e.message())
+                } else if count == 1 {
+                    info(mut state, "Attached 1 file")
+                } else {
+                    info(mut state, "Attached ${count} files")
+                }
+            }
+        }
+        .OpenSettings => {
+            state.overlay = .Settings
+            state.base_dir_input = marklight.domain.TextBuffer.new(state.config.base_dir.clone())
+            state.overlay_error = .None
+        }
+        .ToggleSettings => {
+            if state.overlay is .Settings {
+                state.overlay = .None
+                state.overlay_error = .None
+            } else {
+                state.overlay = .Settings
+                state.base_dir_input = marklight.domain.TextBuffer.new(state.config.base_dir.clone())
+                state.overlay_error = .None
+            }
+        }
+        .SelectTheme(id) => {
+            let has_omarchy_dropin: bool = false
+            if state.omarchy_snapshot is .None {
+                for theme in state.themes {
+                    if theme.id == marklight.domain.OMARCHY_THEME_ID {
+                        has_omarchy_dropin = true
+                        break
+                    }
+                }
+            }
+            let select_dropin: bool = id != marklight.domain.OMARCHY_THEME_ID || has_omarchy_dropin
+            if select_dropin {
+                let found = find_theme(state, id)
+                match found {
+                    .Some(theme) => {
+                        state.theme = theme
+                        state.config.follow_omarchy = .Some(false)
+                        state.config.theme = id.clone()
+                        clear_theme_error(mut state)
+                        refresh_palette(mut state)
+                        persist(mut state)?
+                    }
+                    .None => {
+                        set_theme_error(mut state, "Theme ${id} not found")
+                    }
+                }
+            } else {
+                let config = state.config.clone()
+                config.theme = marklight.domain.OMARCHY_THEME_ID
+                config.follow_omarchy = .Some(true)
+                let discovered = discover(
+                    state.themes_dir,
+                    config,
+                    omarchy_paths_for(state),
+                    state.omarchy_snapshot.clone(),
+                )
+                let errors: Vec<str> = discovered.errors
+                if discovered.omarchy is .Some(omarchy_theme) {
+                    state.themes = discovered.themes
+                    state.theme = discovered.theme
+                    state.omarchy_snapshot = .Some(omarchy_theme)
+                    state.config.follow_omarchy = .Some(true)
+                    state.config.theme = marklight.domain.OMARCHY_THEME_ID
+                    refresh_palette(mut state)
+                    if !errors.is_empty() {
+                        set_theme_error(mut state, std.text.join(errors, "; "))
+                    } else {
+                        clear_theme_error(mut state)
+                    }
+                    persist(mut state)?
+                } else {
+                    let message: str = if errors.is_empty() {
+                        "Omarchy theme not found"
+                    } else {
+                        std.text.join(errors, "; ")
+                    }
+                    set_theme_error(mut state, message)
+                }
+            }
+        }
+        .SetDefaultMode(mode) => {
+            state.config.default_mode = mode
+            persist(mut state)?
+        }
+        .ApplyBaseDir(path) => apply_folder(mut state, path)?
+        .ApplyBaseDirFromInput => {
+            if state.overlay is .Settings {
+                let path: str = state.base_dir_input.text.trim().clone()
+                apply_folder(mut state, path)?
+            }
+        }
+        .PickBaseDirNative => {}
+        .ReloadNotes => reload_notes(mut state)?
+        .ReloadThemes => reload_themes(mut state)
+        .DismissStatus => state.status = .None
+    }
+    let _ = cmd
+}
+
+priv fn find_theme(state: marklight.domain.AppState, id: str) -> Option<marklight.domain.ThemeDefinition> {
+    for theme in state.themes {
+        if theme.id == id {
+            return .Some(theme.clone())
+        }
+    }
+    .None
+}
+
+priv fn file_name(rel: str) -> str {
+    let n: u64 = rel.len
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if rel.byte(i) == '/' || rel.byte(i) == '\\' {
+            return rel[i + 1..n].clone()
+        }
+    }
+    rel.clone()
+}
+
+priv fn file_stem(rel: str) -> str {
+    let name: str = file_name(rel)
+    let i: u64 = name.len
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i > 0 {
+                return name[0..i].clone()
+            }
+            return name.clone()
+        }
+    }
+    name
+}
+
+// ---------------------------------------------------------------------------
+// UI / benchmark helpers
+// ---------------------------------------------------------------------------
+
+pub fn visible_notes(state: marklight.domain.AppState) -> Vec<marklight.domain.NoteEntry> {
+    let out: Vec<marklight.domain.NoteEntry> = Vec.new()
+    let want_archived: bool = state.sidebar_filter == marklight.domain.SidebarFilter.Archived
+    for note in state.notes {
+        if note.archived == want_archived {
+            out.push(note.clone())
+        }
+    }
+    out
+}
+
+pub fn active_tab_mut_edit(mut state: marklight.domain.AppState, new_text: str, sel_start: u64, sel_end: u64) {
+    let active = active_index(state)
+    if active is .Some(i) {
+        let buf = marklight.domain.TextBuffer.new(new_text)
+        buf.set_selection(sel_start, sel_end)
+        state.tabs[i].buffer = buf
+        if !state.tabs[i].archived {
+            state.tabs[i].revision += 1
+            state.tabs[i].dirty_since = .Some(state.clock_secs)
+        }
+    }
+}
+
+pub fn apply_task_enter(mut state: marklight.domain.AppState) -> bool {
+    let active = active_index(state)
+    if active is .None {
+        return false
+    }
+    let .Some(i) = active else { return false }
+    if state.tabs[i].archived {
+        return false
+    }
+    let mode = state.tabs[i].mode
+    if mode == marklight.domain.ViewMode.Read {
+        return false
+    }
+    let range = state.tabs[i].buffer.selection_range()
+    let text: str = state.tabs[i].buffer.text.clone()
+    match marklight.markdown.task_enter(text, range.start, range.end) {
+        .Some(edit) => {
+            state.tabs[i].buffer.replace_range(edit.replace_start, edit.replace_end, edit.insert)
+            state.tabs[i].buffer.set_selection(edit.caret, edit.caret)
+            state.tabs[i].revision += 1
+            state.tabs[i].dirty_since = .Some(state.clock_secs)
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn retain_only_images(mut state: marklight.domain.AppState, paths: Vec<str>) {
+    state.retained_image_paths = paths.clone()
+}

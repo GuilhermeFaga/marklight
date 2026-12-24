@@ -1,0 +1,2700 @@
+/// Markdown live-preview decoration, checklist editing, links, images and display mapping.
+/// Mirrors the Rust reference `src/markdown/mod.rs` (pulldown-cmark offsets) in pure Blood.
+namespace marklight.markdown
+
+// ---------------------------------------------------------------------------
+// Public data types
+// ---------------------------------------------------------------------------
+
+/// A task-list marker found on one source line.
+pub struct TaskMarker {
+    pub checked: bool,
+    pub marker_offset: u64,
+    pub marker_end: u64,
+    pub bullet: u8,
+    pub indent_end: u64,
+}
+
+/// Replacement planned by Enter on a task line.
+pub struct TaskEnterEdit {
+    pub replace_start: u64,
+    pub replace_end: u64,
+    pub insert: str,
+    pub caret: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Internal data types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LineInfo {
+    priv start: u64,
+    priv end: u64,
+    priv next: u64,
+    priv has_nl: bool,
+}
+
+@derive(Copy)
+priv struct ViewLine {
+    priv idx: u64,
+    priv cstart: u64,
+    priv cend: u64,
+    priv lazy: bool = false,
+}
+
+@derive(Copy)
+priv struct ActiveLines {
+    priv enabled: bool,
+    priv start: u64,
+    priv end: u64,
+}
+
+@derive(Copy)
+priv struct BlockStart {
+    priv kind: u64,
+    priv marker_start: u64,
+    priv marker_len: u64,
+    priv aux: u64,
+    priv ch: u8,
+}
+
+@derive(Copy)
+priv struct DestInfo {
+    priv ok: bool,
+    priv dest_start: u64,
+    priv dest_end: u64,
+    priv close_pos: u64,
+}
+
+priv struct RefDef {
+    priv label: str,
+    priv dest: str,
+}
+
+@derive(Copy)
+priv struct AutoInfo {
+    priv ok: bool,
+    priv end_pos: u64,
+    priv dest_start: u64,
+    priv dest_end: u64,
+}
+
+priv struct RefHit {
+    priv ok: bool,
+    priv total_end: u64,
+    priv dest: str,
+}
+
+@derive(Copy)
+priv struct DelimEntry {
+    priv ch: u8,
+    priv orig_len: u64,
+    priv remaining: u64,
+    priv open_end: u64,
+    priv can_close: bool,
+}
+
+@derive(Copy)
+priv struct PairRec {
+    priv kind: u64,
+    priv open_start: u64,
+    priv open_end: u64,
+    priv close_start: u64,
+    priv close_end: u64,
+}
+
+priv struct Engine {
+    priv lines: Vec<LineInfo>,
+    priv active: ActiveLines,
+    priv colors: marklight.domain.ThemeColors,
+    priv out: marklight.domain.LiveDecorations,
+    priv fences: Vec<marklight.domain.ByteRange>,
+    priv collect_links: bool,
+    priv collect_images: bool,
+    priv event_links: Vec<marklight.domain.LinkSpan>,
+    priv image_srcs: Vec<str>,
+    priv refs: Vec<RefDef>,
+}
+
+// ---------------------------------------------------------------------------
+// Small byte/text helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn is_punct_byte(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8) || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn prev_char_at(s: str, i: u64) -> std.text.Char {
+    let k = i
+    while k > 0u64 {
+        k -= 1u64
+        let b = s.byte(k)
+        if (b & 192u8) != 128u8 { break }
+    }
+    std.text.decode_char(s, k).c
+}
+
+priv fn char_is_punct(c: std.text.Char) -> bool {
+    if c < 128u32 { return is_punct_byte(c.to_u8()) }
+    if c > 0x21u32 && !std.text.is_alphanumeric(c) && !std.text.is_whitespace(c) { return true }
+    false
+}
+
+priv fn flank_at(logical: str, i: u64, run_end: u64, from: u64, to: u64) -> (bool, bool, bool, bool) {
+    let prev_ws = true
+    let prev_p = false
+    if i > from {
+        let pc = prev_char_at(logical, i)
+        prev_ws = std.text.is_whitespace(pc)
+        prev_p = char_is_punct(pc)
+    }
+    let next_ws = true
+    let next_p = false
+    if run_end < to {
+        let nc = std.text.decode_char(logical, run_end).c
+        next_ws = std.text.is_whitespace(nc)
+        next_p = char_is_punct(nc)
+    }
+    (prev_ws, next_ws, prev_p, next_p)
+}
+
+priv fn skip_spaces(text: str, from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && is_space_byte(text.byte(p)) { p += 1 }
+    p
+}
+
+priv fn skip_indent_cols(text: str, from: u64, to: u64) -> (u64, u64) {
+    let p = from
+    let cols: u64 = 0
+    while p < to {
+        let b = text.byte(p)
+        if b == ' ' {
+            cols += 1u64
+            p += 1u64
+        } else if b == '\t' {
+            cols = ((cols / 4u64) + 1u64) * 4u64
+            p += 1u64
+        } else { break }
+    }
+    (p, cols)
+}
+
+priv fn column_at(text: str, line_start: u64, pos: u64) -> u64 {
+    let p = line_start
+    let cols: u64 = 0
+    while p < pos {
+        let b = text.byte(p)
+        if b == '\t' {
+            cols = ((cols / 4u64) + 1u64) * 4u64
+        } else {
+            cols += 1u64
+        }
+        p += 1u64
+    }
+    cols
+}
+
+priv fn advance_cols(text: str, from: u64, to: u64, want: u64) -> u64 {
+    let p = from
+    let cols: u64 = 0
+    while p < to && cols < want {
+        let b = text.byte(p)
+        if b == ' ' {
+            cols += 1u64
+            p += 1u64
+        } else if b == '\t' {
+            cols = ((cols / 4u64) + 1u64) * 4u64
+            p += 1u64
+        } else { break }
+    }
+    p
+}
+
+priv fn trim_end_ws(text: str, from: u64, to: u64) -> u64 {
+    let p = to
+    while p > from && is_ws_byte(text.byte(p - 1)) { p -= 1 }
+    p
+}
+
+priv fn split_lines(text: str) -> Vec<LineInfo> {
+    let out = Vec.new<LineInfo>()
+    let n = text.len()
+    let start: u64 = 0
+    loop {
+        let nl = start
+        while nl < n && text.byte(nl) != '\n' { nl += 1 }
+        let end = nl
+        if end > start && text.byte(end - 1) == '\r' { end -= 1 }
+        let next = if nl < n { nl + 1 } else { n }
+        out.push(LineInfo { start: start, end: end, next: next, has_nl: nl < n })
+        if nl >= n { break }
+        start = nl + 1
+    }
+    out
+}
+
+priv fn line_of(lines: Vec<LineInfo>, byte: u64) -> u64 {
+    let n = lines.len()
+    if n == 0 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid].start <= byte { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn last_nl_before(text: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '\n' { return i + 1 }
+    }
+    0
+}
+
+priv fn next_nl(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let p = pos
+    while p < n && text.byte(p) != '\n' { p += 1 }
+    p
+}
+
+priv fn char_len_at(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if b < 128u8 { 1 }
+    else if b < 224u8 { 2 }
+    else if b < 240u8 { 3 }
+    else { 4 }
+}
+
+priv fn str_eq_slice(text: str, start: u64, end: u64, want: str) -> bool {
+    if end < start || end - start != want.len() { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        if text.byte(start + i) != want.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ascii_upper_hash(b: u8) -> bool { b == '#' }
+
+// ---------------------------------------------------------------------------
+// Active-line checks and colour helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_inactive(lines: Vec<LineInfo>, active: ActiveLines, start: u64, end: u64) -> bool {
+    if !active.enabled { return false }
+    if active.start > active.end { return true }
+    if end <= start { return false }
+    if line_of(lines, start) > active.end { return true }
+    if line_of(lines, end - 1) < active.start { return true }
+    false
+}
+
+priv fn opaque(c: marklight.domain.Rgb) -> Option<marklight.domain.Rgba> {
+    .Some(c.to_rgba())
+}
+
+priv fn heading_size(level: u64) -> f64 {
+    if level == 1u64 { 26.0 }
+    else if level == 2u64 { 21.0 }
+    else if level == 3u64 { 18.0 }
+    else if level == 4u64 { 16.0 }
+    else { 15.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Decoration engine primitives
+// ---------------------------------------------------------------------------
+
+priv fn add_delimiter(mut e: Engine, text: str, start: u64, end: u64) {
+    if end <= start { return }
+    if is_inactive(e.lines, e.active, start, end) {
+        e.out.conceal.push(marklight.domain.ByteRange.new(start, end))
+    } else {
+        let sp = marklight.domain.StyleSpan.new(start, end)
+        sp.color = opaque(e.colors.text_muted)
+        e.out.spans.push(sp)
+    }
+}
+
+priv fn marker_span(mut e: Engine, start: u64, end: u64, has_repl: bool, repl: str, color: marklight.domain.Rgba, size: f64) {
+    if end <= start { return }
+    let sp = marklight.domain.StyleSpan.new(start, end)
+    sp.color = .Some(color)
+    if size > 0.0 { sp.font_size = size }
+    e.out.spans.push(sp)
+    if has_repl && is_inactive(e.lines, e.active, start, end) {
+        e.out.replacements.push(marklight.domain.Replacement { start: start, end: end, text: repl.clone(), color: .None })
+    }
+}
+
+// kind: 1 strong, 2 emphasis, 3 strike, 4 code, 5 link
+priv fn inline_decoration(mut e: Engine, text: str, r_start: u64, r_end: u64, left: u64, right: u64, kind: u64) {
+    if r_end <= r_start { return }
+    if r_end - r_start < left + right { return }
+    let inner_start = r_start + left
+    let inner_end = r_end - right
+    if inner_end < inner_start { return }
+    if inner_start > text.len() || inner_end > text.len() { return }
+    if !text.is_char_boundary(inner_start) || !text.is_char_boundary(inner_end) { return }
+    if kind == 3u64 && e.active.enabled && r_end - r_start > 2u64 * left {
+        e.out.strikes.push(marklight.domain.ByteRange.new(inner_start, inner_end))
+    }
+    add_delimiter(mut e, text, r_start, inner_start)
+    if inner_end > inner_start {
+        let sp = marklight.domain.StyleSpan.new(inner_start, inner_end)
+        if kind == 1u64 {
+            sp.bold = true
+            sp.color = opaque(e.colors.text_strong)
+        } else if kind == 2u64 {
+            sp.italic = true
+            sp.color = opaque(e.colors.italic_accent)
+        } else if kind == 3u64 {
+            sp.color = opaque(e.colors.text_muted)
+        } else if kind == 4u64 {
+            sp.mono = true
+            sp.color = opaque(e.colors.code_fg)
+            sp.bg = opaque(e.colors.code_bg)
+            sp.bg_radius = 3.0
+        } else if kind == 5u64 {
+            sp.underline = true
+            sp.color = opaque(e.colors.accent)
+        }
+        e.out.spans.push(sp)
+    }
+    add_delimiter(mut e, text, inner_end, r_end)
+}
+
+// ---------------------------------------------------------------------------
+// Task-marker primitives
+// ---------------------------------------------------------------------------
+
+/// Parse a task-list marker at the start of `line` (leading spaces/tabs allowed).
+/// All returned offsets are absolute document byte offsets.
+pub fn task_marker(line: str, line_start: u64) -> Option<TaskMarker> {
+    let n = line.len()
+    let off: u64 = 0
+    while off < n && is_space_byte(line.byte(off)) { off += 1 }
+    if off >= n { return .None }
+    let bullet = line.byte(off)
+    if bullet != '-' && bullet != '+' && bullet != '*' { return .None }
+    let p = off + 1
+    let q = skip_spaces(line, p, n)
+    if q == p { return .None }
+    if q + 3 > n { return .None }
+    if line.byte(q) != '[' || line.byte(q + 2) != ']' { return .None }
+    let mid = line.byte(q + 1)
+    let checked = false
+    if mid == 'x' || mid == 'X' { checked = true }
+    else if mid == ' ' || mid == '~' { checked = false }
+    else { return .None }
+    let tail = q + 3
+    if tail < n {
+        let t = line.byte(tail)
+        if !is_ws_byte(t) { return .None }
+    }
+    let marker_end = line_start + q + 3
+    if tail < n && line.byte(tail) == ' ' { marker_end += 1 }
+    .Some(TaskMarker {
+        checked: checked,
+        marker_offset: line_start + q,
+        marker_end: marker_end,
+        bullet: bullet,
+        indent_end: line_start + off,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Standalone fenced-code scanner (used by hit/enter/link helpers)
+// ---------------------------------------------------------------------------
+
+priv fn fence_scan_start(text: str, start: u64, end: u64) -> u64 {
+    let p = start
+    loop {
+        let q = p
+        let count: u64 = 0
+        while q < end && count < 3 && is_space_byte(text.byte(q)) { q += 1; count += 1 }
+        if q < end && text.byte(q) == '>' {
+            p = q + 1
+            if p < end && text.byte(p) == ' ' { p += 1 }
+            if p < end && text.byte(p) == '\t' { p += 1 }
+            continue
+        }
+        if q < end {
+            let b = text.byte(q)
+            if b == '-' || b == '+' || b == '*' {
+                let r = q + 1u64
+                if r == end || is_space_byte(text.byte(r)) {
+                    p = skip_spaces(text, r, end)
+                    continue
+                }
+            }
+            if b >= '0' && b <= '9' {
+                let r = q
+                while r < end && r - q < 9u64 && text.byte(r) >= '0' && text.byte(r) <= '9' { r += 1u64 }
+                if r > q && r < end && (text.byte(r) == '.' || text.byte(r) == ')') {
+                    let r2 = r + 1u64
+                    if r2 == end || is_space_byte(text.byte(r2)) {
+                        p = skip_spaces(text, r2, end)
+                        continue
+                    }
+                }
+            }
+        }
+        return q
+    }
+}
+
+priv fn fence_open_at(text: str, p: u64, end: u64) -> u64 {
+    if p >= end { return 0 }
+    let ch = text.byte(p)
+    if ch != '`' && ch != '~' { return 0 }
+    let q = p
+    while q < end && text.byte(q) == ch { q += 1 }
+    let width = q - p
+    if width < 3 { return 0 }
+    if ch == '`' {
+        let r = q
+        while r < end {
+            if text.byte(r) == '`' { return 0 }
+            r += 1
+        }
+    }
+    width
+}
+
+priv fn fence_close_at(text: str, p: u64, end: u64, ch: u8, width: u64) -> bool {
+    if p >= end || text.byte(p) != ch { return false }
+    let q = p
+    while q < end && text.byte(q) == ch { q += 1 }
+    if q - p < width { return false }
+    while q < end {
+        if !is_space_byte(text.byte(q)) { return false }
+        q += 1
+    }
+    true
+}
+
+priv fn fenced_at(text: str, byte: u64) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let pos: u64 = 0
+    let in_fence = false
+    let ch: u8 = 0
+    let width: u64 = 0
+    let fence_start: u64 = 0
+    while pos < n {
+        let nl = next_nl(text, pos)
+        let end = nl
+        if end > pos && text.byte(end - 1) == '\r' { end -= 1 }
+        let next = if nl < n { nl + 1 } else { n }
+        let p = fence_scan_start(text, pos, end)
+        if !in_fence {
+            let w = fence_open_at(text, p, end)
+            if w > 0 {
+                in_fence = true
+                ch = text.byte(p)
+                width = w
+                fence_start = p
+            }
+        } else {
+            if fence_close_at(text, p, end, ch, width) {
+                if byte >= fence_start && byte < end { return true }
+                in_fence = false
+            }
+        }
+        pos = next
+        if in_fence && byte >= fence_start && pos > byte {
+            // Still inside an open fence at or past the query byte; once the
+            // opening fence started before byte, no later close can exclude it
+            // unless close happens on this/next line; defer to loop above.
+        }
+    }
+    if in_fence && byte >= fence_start { return true }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Block detection
+// ---------------------------------------------------------------------------
+
+// kinds: 1 fence, 2 atx heading, 3 rule, 4 quote, 5 bullet item, 6 ordered item, 7 indented code
+priv fn detect_block_start(text: str, v: ViewLine) -> Option<BlockStart> {
+    let end = v.cend
+    let ind = skip_indent_cols(text, v.cstart, end)
+    let p = ind.0
+    if p >= end { return .None }
+    let indent = ind.1
+    if indent >= 4u64 {
+        return .Some(BlockStart { kind: 7u64, marker_start: p, marker_len: 0, aux: 0, ch: 0 })
+    }
+    let b = text.byte(p)
+    // Fence
+    if b == '`' || b == '~' {
+        let w = fence_open_at(text, p, end)
+        if w > 0 {
+            return .Some(BlockStart { kind: 1u64, marker_start: p, marker_len: w, aux: w, ch: b })
+        }
+    }
+    // ATX heading
+    if b == '#' {
+        let q = p
+        while q < end && text.byte(q) == '#' { q += 1 }
+        let level = q - p
+        if level >= 1u64 && level <= 6u64 {
+            if q == end || is_space_byte(text.byte(q)) {
+                return .Some(BlockStart { kind: 2u64, marker_start: p, marker_len: level, aux: level, ch: b })
+            }
+        }
+    }
+    // Thematic rule
+    if b == '-' || b == '*' || b == '_' {
+        let q = p
+        let count: u64 = 0
+        let ok = true
+        while q < end {
+            let c = text.byte(q)
+            if c == b { count += 1 }
+            else if !is_space_byte(c) { ok = false; break }
+            q += 1
+        }
+        if ok && count >= 3u64 {
+            return .Some(BlockStart { kind: 3u64, marker_start: p, marker_len: trim_end_ws(text, p, end) - p, aux: count, ch: b })
+        }
+    }
+    // Blockquote
+    if b == '>' {
+        return .Some(BlockStart { kind: 4u64, marker_start: p, marker_len: 1, aux: 0, ch: b })
+    }
+    // Bullet list item
+    if b == '-' || b == '+' || b == '*' {
+        let q = p + 1
+        if q == end || is_space_byte(text.byte(q)) {
+            return .Some(BlockStart { kind: 5u64, marker_start: p, marker_len: 1, aux: 0, ch: b })
+        }
+    }
+    // Ordered list item
+    if b >= '0' && b <= '9' {
+        let q = p
+        while q < end && q - p < 9u64 && text.byte(q) >= '0' && text.byte(q) <= '9' { q += 1 }
+        let digits = q - p
+        if digits > 0 && q < end && (text.byte(q) == '.' || text.byte(q) == ')') {
+            let after = q + 1
+            if after == end || is_space_byte(text.byte(after)) {
+                return .Some(BlockStart { kind: 6u64, marker_start: p, marker_len: digits + 1u64, aux: digits, ch: text.byte(q) })
+            }
+        }
+    }
+    .None
+}
+
+priv fn list_item_nonblank(text: str, v: ViewLine, bs: BlockStart) -> bool {
+    let after = bs.marker_start + bs.marker_len
+    let p = skip_spaces(text, after, v.cend)
+    p < v.cend
+}
+
+priv fn ordered_start_value(text: str, bs: BlockStart) -> u64 {
+    let digits = bs.marker_len - 1u64
+    let p = bs.marker_start
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits {
+        val = val * 10u64 + (text.byte(p + i) - '0').to_u64()
+        i += 1u64
+    }
+    let _ = digits
+    val
+}
+
+priv fn interrupts_paragraph(text: str, v: ViewLine) -> bool {
+    let bso = detect_block_start(text, v)
+    if bso is .None { return false }
+    let bs = match bso { .Some(x) => x, .None => return false }
+    if bs.kind == 7u64 { return false }
+    if bs.kind == 5u64 { return list_item_nonblank(text, v, bs) }
+    if bs.kind == 6u64 {
+        if !list_item_nonblank(text, v, bs) { return false }
+        return ordered_start_value(text, bs) == 1u64
+    }
+    true
+}
+
+priv fn is_blank_view(text: str, v: ViewLine) -> bool {
+    let p = skip_spaces(text, v.cstart, v.cend)
+    p >= v.cend
+}
+
+priv fn setext_level(text: str, v: ViewLine) -> u64 {
+    let end = v.cend
+    let p = skip_spaces(text, v.cstart, end)
+    if p >= end { return 0 }
+    let ch = text.byte(p)
+    if ch != '=' && ch != '-' { return 0 }
+    let q = p
+    while q < end && text.byte(q) == ch { q += 1 }
+    let r = skip_spaces(text, q, end)
+    if r < end { return 0 }
+    if ch == '=' { 1 } else { 2 }
+}
+
+// ---------------------------------------------------------------------------
+// Tables and HTML blocks
+// ---------------------------------------------------------------------------
+
+priv fn has_unescaped_pipe(text: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' && i + 1u64 < end { i += 2u64; continue }
+        if b == '|' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn table_delimiter_ok(text: str, v: ViewLine) -> bool {
+    let start = v.cstart
+    let end = v.cend
+    let i = start
+    let seg_start = start
+    let cells: u64 = 0
+    let valid: u64 = 0
+    let any_bad = false
+    while i <= end {
+        if i == end || text.byte(i) == '|' {
+            let a = skip_spaces(text, seg_start, i)
+            let b = trim_end_ws(text, seg_start, i)
+            if b > a {
+                cells += 1u64
+                let p = a
+                let q = b
+                let p2 = if p < q && text.byte(p) == ':' { p + 1u64 } else { p }
+                let q2 = q
+                if q2 > p2 && text.byte(q2 - 1u64) == ':' { q2 -= 1u64 }
+                let ok = q2 > p2
+                let k = p2
+                while k < q2 {
+                    if text.byte(k) != '-' { ok = false; break }
+                    k += 1u64
+                }
+                if ok { valid += 1u64 }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    cells > 0u64 && valid == cells
+}
+
+priv fn process_table_row(mut e: Engine, text: str, lines: Vec<LineInfo>, v: ViewLine) {
+    let start = v.cstart
+    let end = v.cend
+    let i = start
+    let seg_start = start
+    while i <= end {
+        if i == end || text.byte(i) == '|' {
+            let cs = seg_start
+            let ce = i
+            if ce > cs {
+                let cells = Vec.new<ViewLine>()
+                cells.push(ViewLine { idx: v.idx, cstart: cs, cend: ce })
+                parse_inline_views(mut e, text, lines, cells)
+            }
+            seg_start = i + 1u64
+        } else if text.byte(i) == '\\' && i + 1u64 < end {
+            i += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn tag_eq_ci(text: str, start: u64, end: u64, name: str) -> bool {
+    if end - start != name.len() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if lower_ascii(text.byte(start + i)) != lower_ascii(name.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn known_block_tag(text: str, start: u64, end: u64) -> bool {
+    let names = ["address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"]
+    let i: u64 = 0
+    while i < names.len() {
+        if tag_eq_ci(text, start, end, names[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn html_block_kind(text: str, v: ViewLine) -> u64 {
+    let end = v.cend
+    let p0 = v.cstart
+    let sp: u64 = 0
+    while p0 < end && sp < 4u64 && is_space_byte(text.byte(p0)) { sp += 1u64; p0 += 1u64 }
+    if sp > 3u64 || p0 >= end || text.byte(p0) != '<' { return 0 }
+    let q = p0 + 1u64
+    if q >= end { return 0 }
+    let b = text.byte(q)
+    if b == '!' {
+        if q + 2u64 < end && text.byte(q + 1u64) == '-' && text.byte(q + 2u64) == '-' { return 1 }
+        if q + 7u64 <= end && str_eq_slice(text, q, q + 7u64, "![CDATA[") { return 4 }
+        if q + 1u64 < end && (text.byte(q + 1u64) >= 'A' && text.byte(q + 1u64) <= 'Z') { return 3 }
+        return 0
+    }
+    if b == '?' { return 2 }
+    let tag_start = if b == '/' { q + 1u64 } else { q }
+    if tag_start >= end || !ascii_alpha(text.byte(tag_start)) { return 0 }
+    let tag_end = tag_start
+    while tag_end < end {
+        let c = text.byte(tag_end)
+        if ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-' { tag_end += 1u64 } else { break }
+    }
+    if tag_end >= end { return 0 }
+    let nxt = text.byte(tag_end)
+    if !(is_space_byte(nxt) || nxt == '>' || nxt == '/') { return 0 }
+    let name_start = tag_start
+    let name_end = tag_end
+    let name_p = name_start
+    let name_e = name_end
+    if tag_eq_ci(text, name_p, name_e, "script") || tag_eq_ci(text, name_p, name_e, "pre") || tag_eq_ci(text, name_p, name_e, "style") || tag_eq_ci(text, name_p, name_e, "textarea") {
+        return 5
+    }
+    if known_block_tag(text, name_p, name_e) { return 6 }
+    // type 7: complete open or closing tag alone on the line
+    let r = tag_end
+    while r < end && text.byte(r) != '>' { r += 1u64 }
+    if r < end && text.byte(r) == '>' {
+        let after = skip_spaces(text, r + 1u64, end)
+        if after >= end { return 7 }
+    }
+    0
+}
+
+priv fn line_has_slice(text: str, v: ViewLine, want: str) -> bool {
+    let end = v.cend
+    let wl = want.len()
+    if wl == 0u64 { return true }
+    let start = v.cstart
+    if end < start + wl { return false }
+    let last = end - wl
+    let i = start
+    while i <= last {
+        if str_eq_slice(text, i, i + wl, want) { return true }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Block decoration routines
+// ---------------------------------------------------------------------------
+
+priv fn decorate_heading(mut e: Engine, text: str, start: u64, level: u64, line_end: u64) {
+    let hashes: u64 = 0
+    while start + hashes < line_end && text.byte(start + hashes) == '#' { hashes += 1 }
+    let body = start
+    if hashes == level {
+        body = skip_spaces(text, start + hashes, line_end)
+        add_delimiter(mut e, text, start, body)
+    }
+    if body < line_end {
+        let sp = marklight.domain.StyleSpan.new(body, line_end)
+        sp.bold = true
+        sp.color = opaque(e.colors.heading)
+        if e.active.enabled { sp.font_size = heading_size(level) }
+        e.out.spans.push(sp)
+    }
+}
+
+priv fn decorate_rule(mut e: Engine, text: str, start: u64, end: u64) {
+    marker_span(mut e, start, end, true, "────────────────", e.colors.border_strong.to_rgba(), 0.0)
+}
+
+priv fn decorate_item(mut e: Engine, text: str, start: u64) {
+    let li = line_of(e.lines, start)
+    let line_end = e.lines[li].end
+    let b = text.byte(start)
+    let color = e.colors.list_marker.to_rgba()
+    let size: f64 = 0.0
+    let has_repl = false
+    let repl: str = ""
+    let len: u64 = 0
+    if b == '-' || b == '+' || b == '*' {
+        let tm = task_marker(text[start..line_end], start)
+        if tm is .Some(task) {
+            len = task.marker_end - start
+            if is_inactive(e.lines, e.active, start, start + len) {
+                if task.checked {
+                    color = e.colors.accent.to_rgba()
+                } else {
+                    color = e.colors.text_muted.with_alpha(0.55)
+                }
+                size = marklight.domain.TASK_CHECKBOX_SIZE
+            }
+            has_repl = true
+            repl = if task.checked { "☑ " } else { "☐ " }
+        } else {
+            let p = start + 1
+            while p < line_end && is_space_byte(text.byte(p)) { p += 1 }
+            len = p - start
+            has_repl = true
+            repl = "• "
+        }
+    } else {
+        let q = start
+        while q < line_end && text.byte(q) >= '0' && text.byte(q) <= '9' { q += 1 }
+        let digits = q - start
+        if digits == 0 || q >= line_end || (text.byte(q) != '.' && text.byte(q) != ')') { return }
+        let p = q + 1
+        while p < line_end && is_space_byte(text.byte(p)) { p += 1 }
+        len = p - start
+    }
+    marker_span(mut e, start, start + len, has_repl, repl, color, size)
+    if size > 0.0 {
+        // task marker color/size handled; nothing else
+    }
+}
+
+priv fn decorate_quote(mut e: Engine, text: str, q_start: u64, q_end: u64) {
+    if q_end <= q_start { return }
+    let first = line_of(e.lines, q_start)
+    let last = line_of(e.lines, q_end - 1)
+    let color = e.colors.quote_rule
+    if e.active.enabled {
+        let i = first
+        while i <= last {
+            e.out.line_fills.push(marklight.domain.LineFill.new(i, color.with_alpha(0.08)))
+            i += 1
+        }
+    }
+    let column = q_start - e.lines[first].start
+    let i = first
+    while i <= last {
+        let line = e.lines[i]
+        let pos = line.start + column
+        if pos < line.end && text.byte(pos) == '>' {
+            let len: u64 = 1
+            if pos + 1 < line.end && text.byte(pos + 1) == ' ' { len = 2 }
+            marker_span(mut e, pos, pos + len, true, "│ ", color.to_rgba(), 0.0)
+        }
+        i += 1
+    }
+}
+
+priv fn decorate_fence(mut e: Engine, text: str, r_start: u64, r_end: u64, ch: u8, width: u64) {
+    let first = line_of(e.lines, r_start)
+    let last = if r_end > r_start { line_of(e.lines, r_end - 1) } else { first }
+    let code_bg = e.colors.code_bg
+    if e.active.enabled {
+        let i = first
+        while i <= last {
+            e.out.line_fills.push(marklight.domain.LineFill.new(i, code_bg.to_rgba()))
+            i += 1
+        }
+    }
+    let i = first
+    while i <= last {
+        let line = e.lines[i]
+        if line.end > line.start {
+            let ts = skip_spaces(text, line.start, line.end)
+            let te = trim_end_ws(text, line.start, line.end)
+            let is_fence = i == first
+            if !is_fence && i == last && te >= ts && te - ts >= width {
+                let all = true
+                let k = ts
+                while k < te {
+                    if text.byte(k) != ch { all = false; break }
+                    k += 1
+                }
+                if all { is_fence = true }
+            }
+            let col = if is_fence { e.colors.text_muted } else { e.colors.code_fg }
+            let sp = marklight.domain.StyleSpan.new(line.start, line.end)
+            sp.mono = true
+            sp.color = opaque(col)
+            e.out.spans.push(sp)
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline decoration primitives
+// ---------------------------------------------------------------------------
+
+priv fn label_end_byte(text: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    if text.byte(start) == '<' {
+        if text.byte(end - 1) == '>' { return .Some(end - start) }
+        return .None
+    }
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '[' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == ']' {
+            if depth == 1u64 { return .Some(i - start) }
+            if depth > 0u64 { depth -= 1 }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn decorate_image(mut e: Engine, text: str, r_start: u64, r_end: u64, dest: str) {
+    marker_span(mut e, r_start, r_end, false, "", e.colors.text_muted.to_rgba(), 0.0)
+    if e.collect_images {
+        e.image_srcs.push(dest.clone())
+    }
+    if is_inactive(e.lines, e.active, r_start, r_end) || dest.is_empty() { return }
+    let le = label_end_byte(text, r_start, r_end)
+    if le is .Some(rel) {
+        let bracket = r_start + rel
+        if bracket + 1 < r_end && text.byte(bracket) == ']' && text.byte(bracket + 1) == '(' {
+            let ts = bracket + 2
+            while ts < r_end && is_ws_byte(text.byte(ts)) { ts += 1 }
+            if ts < r_end && text.byte(ts) == '<' { ts += 1 }
+            let dl = dest.len()
+            if ts + dl <= r_end && str_eq_slice(text, ts, ts + dl, dest) {
+                marker_span(mut e, ts, ts + dl, false, "", e.colors.accent.to_rgba(), 0.0)
+            }
+        }
+    }
+}
+
+priv fn parse_link_dest(text: str, logical: str, open_paren: u64, to: u64) -> DestInfo {
+    let p = open_paren + 1
+    while p < to && is_ws_byte(logical.byte(p)) { p += 1 }
+    let dest_start = p
+    let dest_end = p
+    if p < to && logical.byte(p) == '<' {
+        p += 1
+        dest_start = p
+        let ok = false
+        while p < to {
+            let b = logical.byte(p)
+            if b == '>' { ok = true; p += 1; break }
+            if b == '\n' || b == '<' { break }
+            p += 1
+        }
+        if !ok { return DestInfo { ok: false, dest_start: 0, dest_end: 0, close_pos: 0 } }
+        dest_end = p - 1
+    } else {
+        let depth: u64 = 0
+        while p < to {
+            let b = logical.byte(p)
+            if b == '\\' && p + 1 < to { p += 2; continue }
+            if is_ws_byte(b) { break }
+            if b == '(' { depth += 1; if depth > 32u64 { return DestInfo { ok: false, dest_start: 0, dest_end: 0, close_pos: 0 } }; p += 1; continue }
+            if b == ')' {
+                if depth == 0u64 { break }
+                depth -= 1
+                p += 1
+                continue
+            }
+            p += 1
+        }
+        dest_end = p
+    }
+    let q = p
+    while q < to && is_ws_byte(logical.byte(q)) { q += 1 }
+    // Optional title
+    if q < to {
+        let tb = logical.byte(q)
+        if tb == '"' || tb == '\'' || tb == '(' {
+            let close_b: u8 = if tb == '(' { ')' } else { tb }
+            q += 1
+            let ok = false
+            while q < to {
+                let b = logical.byte(q)
+                if b == '\\' && q + 1 < to { q += 2; continue }
+                if b == close_b { q += 1; ok = true; break }
+                q += 1
+            }
+            if !ok { return DestInfo { ok: false, dest_start: 0, dest_end: 0, close_pos: 0 } }
+            while q < to && is_ws_byte(logical.byte(q)) { q += 1 }
+        }
+    }
+    if q < to && logical.byte(q) == ')' {
+        DestInfo { ok: true, dest_start: dest_start, dest_end: dest_end, close_pos: q }
+    } else {
+        DestInfo { ok: false, dest_start: 0, dest_end: 0, close_pos: 0 }
+    }
+}
+
+priv fn find_label_close(logical: str, from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let b = logical.byte(i)
+        if b == '\\' {
+            if i + 1 < to { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == '`' {
+            let run: u64 = 0
+            while i + run < to && logical.byte(i + run) == '`' { run += 1 }
+            let j = i + run
+            let found: u64 = 0
+            while j < to {
+                if logical.byte(j) == '`' {
+                    let r: u64 = 0
+                    while j + r < to && logical.byte(j + r) == '`' { r += 1 }
+                    if r == run { found = j + r; break }
+                    j += r
+                    continue
+                }
+                j += 1
+            }
+            if found > 0 { i = found; continue }
+            i += run
+            continue
+        }
+        if b == '[' { depth += 1; i += 1; continue }
+        if b == ']' {
+            if depth == 0u64 { return i }
+            depth -= 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    to
+}
+
+priv fn code_inner(logical: str, from: u64, to: u64) -> str {
+    let out: str = ""
+    if to <= from { return out }
+    // collapse line endings to spaces
+    let i = from
+    while i < to {
+        let b = logical.byte(i)
+        if b == '\n' || b == '\r' {
+            out.push(" ")
+            i += 1
+        } else {
+            let cl = char_len_at(logical, i)
+            out.push(logical[i..i + cl])
+            i += cl
+        }
+    }
+    // strip one leading and trailing space if both present and content not all spaces
+    if out.len() >= 2 && out.byte(0) == ' ' && out.byte(out.len() - 1) == ' ' {
+        let all_space = true
+        let k: u64 = 0
+        while k < out.len() {
+            if out.byte(k) != ' ' { all_space = false; break }
+            k += 1
+        }
+        if !all_space {
+            return out[1..out.len() - 1].clone()
+        }
+    }
+    out
+}
+
+priv fn alt_text(logical: str, from: u64, to: u64) -> str {
+    let out: str = ""
+    let pending: u64 = 0
+    let line_start = true
+    let i: u64 = from
+    while i < to {
+        let b = logical.byte(i)
+        if b == '\n' || b == '\r' {
+            pending = 0
+            line_start = true
+            i += 1u64
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            if !line_start { pending += 1u64 }
+            i += 1u64
+            continue
+        }
+        if b == '\\' && i + 1u64 < to && is_punct_byte(logical.byte(i + 1u64)) {
+            push_spaces(mut out, pending)
+            pending = 0
+            out.push(logical[i + 1u64..i + 2u64])
+            line_start = false
+            i += 2u64
+            continue
+        }
+        if b == '`' {
+            let run: u64 = 0
+            while i + run < to && logical.byte(i + run) == '`' { run += 1u64 }
+            let j = i + run
+            let found: u64 = 0
+            while j < to {
+                if logical.byte(j) == '`' {
+                    let r: u64 = 0
+                    while j + r < to && logical.byte(j + r) == '`' { r += 1u64 }
+                    if r == run { found = j + r; break }
+                    j += r
+                    continue
+                }
+                j += 1u64
+            }
+            push_spaces(mut out, pending)
+            pending = 0
+            if found > 0u64 {
+                out.push(code_inner(logical, i + run, found - run))
+                i = found
+            } else {
+                out.push(logical[i..i + run])
+                i += run
+            }
+            line_start = false
+            continue
+        }
+        if b == '[' || (b == '!' && i + 1u64 < to && logical.byte(i + 1u64) == '[') {
+            let is_img = b == '!'
+            let ls = if is_img { i + 2u64 } else { i + 1u64 }
+            let close = find_label_close(logical, ls, to)
+            if close < to && close + 1u64 < to && logical.byte(close + 1u64) == '(' {
+                let di = parse_link_dest(logical, logical, close + 1u64, to)
+                if di.ok {
+                    push_spaces(mut out, pending)
+                    pending = 0
+                    out.push(alt_text(logical, ls, close))
+                    line_start = false
+                    i = di.close_pos + 1u64
+                    continue
+                }
+            }
+            push_spaces(mut out, pending)
+            pending = 0
+            if is_img { out.push("!") } else { out.push("[") }
+            line_start = false
+            i += 1u64
+            continue
+        }
+        if b == '*' || b == '_' || b == '~' {
+            let run: u64 = 0
+            while i + run < to && logical.byte(i + run) == b { run += 1u64 }
+            let fl = flank_at(logical, i, i + run, from, to)
+            let prev_ws = fl.0
+            let next_ws = fl.1
+            let prev_p = fl.2
+            let next_p = fl.3
+            let left = !next_ws && (!next_p || prev_ws || prev_p)
+            let right = !prev_ws && (!prev_p || next_ws || next_p)
+            let drop = if b == '_' { (left && (!right || prev_p)) || (right && (!left || next_p)) } else { left || right }
+            if drop { i += run; continue }
+            push_spaces(mut out, pending)
+            pending = 0
+            out.push(logical[i..i + run])
+            line_start = false
+            i += run
+            continue
+        }
+        push_spaces(mut out, pending)
+        pending = 0
+        let cl = char_len_at(logical, i)
+        out.push(logical[i..i + cl])
+        line_start = false
+        i += cl
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Autolinks and reference definitions
+// ---------------------------------------------------------------------------
+
+priv fn auto_uri_body(text: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let b0 = text.byte(start)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    let i = start + 1u64
+    let scheme_len: u64 = 1
+    while i < end {
+        let b = text.byte(i)
+        if b == ':' {
+            if scheme_len < 2u64 || scheme_len > 32u64 { return false }
+            if i + 1u64 >= end { return false }
+            let k = i + 1u64
+            while k < end {
+                let c = text.byte(k)
+                if c <= 32u8 || c == 127u8 || c == '<' || c == '>' { return false }
+                k += 1u64
+            }
+            return true
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-' {
+            scheme_len += 1u64
+            if scheme_len > 32u64 { return false }
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn auto_email_body(text: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    let at_idx: i64 = -1
+    while i < end {
+        let b = text.byte(i)
+        if b == '@' {
+            if at_idx >= 0i64 { return false }
+            at_idx = i.to_i64()
+        } else if b <= 32u8 || b == '<' || b == '>' { return false }
+        i += 1u64
+    }
+    if at_idx < 0i64 { return false }
+    let at = at_idx.to_u64()
+    if at == start || at + 1u64 >= end { return false }
+    let k = start
+    while k < at {
+        let b = text.byte(k)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '/' || b == '=' || b == '?' || b == '^' || b == '_' || b == '`' || b == '{' || b == '|' || b == '}' || b == '~' || b == '-' {
+            k += 1u64
+        } else { return false }
+    }
+    let k2 = at + 1u64
+    let label_len: u64 = 0
+    while k2 < end {
+        let b = text.byte(k2)
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 { return false }
+            label_len = 0u64
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' {
+            if label_len == 0u64 && b == '-' { return false }
+            label_len += 1u64
+        } else { return false }
+        k2 += 1u64
+    }
+    if label_len == 0u64 || label_len > 63u64 { return false }
+    true
+}
+
+priv fn autolink_at(logical: str, i: u64, to: u64) -> AutoInfo {
+    if i >= to || logical.byte(i) != '<' { return AutoInfo { ok: false, end_pos: 0, dest_start: 0, dest_end: 0 } }
+    let j = i + 1u64
+    while j < to {
+        let b = logical.byte(j)
+        if b == '>' {
+            let ds = i + 1u64
+            let de = j
+            if de <= ds { return AutoInfo { ok: false, end_pos: 0, dest_start: 0, dest_end: 0 } }
+            if auto_uri_body(logical, ds, de) || auto_email_body(logical, ds, de) {
+                return AutoInfo { ok: true, end_pos: j + 1u64, dest_start: ds, dest_end: de }
+            }
+            return AutoInfo { ok: false, end_pos: 0, dest_start: 0, dest_end: 0 }
+        }
+        if b == '<' || b == '\n' || b == '\r' { break }
+        j += 1u64
+    }
+    AutoInfo { ok: false, end_pos: 0, dest_start: 0, dest_end: 0 }
+}
+
+priv fn normalize_label(src: str) -> str {
+    let out: str = ""
+    let n = src.len()
+    let i: u64 = 0
+    let pending_space = false
+    let started = false
+    while i < n {
+        let b = src.byte(i)
+        if is_ws_byte(b) {
+            if started { pending_space = true }
+            i += 1u64
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        started = true
+        let cl = char_len_at(src, i)
+        out.push(src[i..i + cl])
+        i += cl
+    }
+    std.text.ascii_lower_str(out)
+}
+
+priv fn find_close_bracket(text: str, start: u64, end: u64) -> u64 {
+    if start >= end || text.byte(start) != '[' { return end }
+    let i = start + 1u64
+    let depth: u64 = 0
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '[' { depth += 1u64; i += 1u64; continue }
+        if b == ']' {
+            if depth == 0u64 { return i }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn parse_ref_label(text: str, start: u64, end: u64) -> Option<str> {
+    // start points at '['; returns normalized label if valid closed bracket found
+    if start >= end || text.byte(start) != '[' { return .None }
+    let i = start + 1u64
+    let depth: u64 = 0
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '[' { depth += 1u64; i += 1u64; continue }
+        if b == ']' {
+            if depth == 0u64 {
+                if i == start + 1u64 { return .None }
+                return .Some(normalize_label(text[start + 1u64..i]))
+            }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ref_def_at(text: str, start: u64, end: u64) -> Option<RefDef> {
+    let p = start
+    let sp: u64 = 0
+    while p < end && sp < 3u64 && is_space_byte(text.byte(p)) { p += 1u64; sp += 1u64 }
+    if p >= end || text.byte(p) != '[' { return .None }
+    let close = find_close_bracket(text, p, end)
+    if close >= end || close == p + 1u64 { return .None }
+    let label = normalize_label(text[p + 1u64..close])
+    let q = close + 1u64
+    if q >= end || text.byte(q) != ':' { return .None }
+    let q1 = q + 1u64
+    let q2 = skip_ws_all(text, q1, end)
+    if q2 >= end { return .None }
+    let ds = q2
+    let de = q2
+    if text.byte(q2) == '<' {
+        let q3 = q2 + 1u64
+        let ds2 = q3
+        let q4 = scan_to_byte(text, q3, end, '>')
+        if q4 >= end { return .None }
+        de = q4
+        ds = ds2
+        let after = q4 + 1u64
+        let rest = skip_ws_all(text, after, end)
+        if rest < end {
+            if !title_like_to_end(text, rest, end) { return .None }
+        }
+        return .Some(RefDef { label: label, dest: decode_dest(text[ds..de]) })
+    }
+    let dstart = q2
+    let dpos = scan_dest_end(text, q2, end)
+    let dend = dpos
+    if dend <= dstart { return .None }
+    let rest = skip_ws_all(text, dpos, end)
+    if rest < end {
+        if !title_like_to_end(text, rest, end) { return .None }
+    }
+    .Some(RefDef { label: label, dest: decode_dest(text[dstart..dend]) })
+}
+
+priv fn skip_ws_all(text: str, from: u64, end: u64) -> u64 {
+    let p = from
+    while p < end && is_ws_byte(text.byte(p)) { p += 1u64 }
+    p
+}
+
+priv fn scan_to_byte(text: str, from: u64, end: u64, ch: u8) -> u64 {
+    let p = from
+    while p < end && text.byte(p) != ch { p += 1u64 }
+    p
+}
+
+priv fn scan_dest_end(text: str, from: u64, end: u64) -> u64 {
+    let p = from
+    while p < end {
+        let b = text.byte(p)
+        if is_ws_byte(b) { break }
+        if b == '\\' && p + 1u64 < end { p += 2u64; continue }
+        p += 1u64
+    }
+    p
+}
+
+priv fn title_like_to_end(text: str, start: u64, end: u64) -> bool {
+    let r0 = skip_ws_all(text, start, end)
+    if r0 >= end { return true }
+    let tb = text.byte(r0)
+    if tb != '"' && tb != '\'' && tb != '(' { return false }
+    let cb: u8 = if tb == '(' { ')' } else { tb }
+    let r = r0 + 1u64
+    while r < end {
+        let b = text.byte(r)
+        if b == '\\' && r + 1u64 < end { r += 2u64; continue }
+        if b == cb {
+            let rest = skip_ws_all(text, r + 1u64, end)
+            return rest >= end
+        }
+        r += 1u64
+    }
+    false
+}
+
+priv fn ref_def_line(text: str, v: ViewLine) -> bool {
+    let rd = ref_def_at(text, v.cstart, v.cend)
+    rd.is_some()
+}
+
+priv fn collect_ref_defs(text: str, lines: Vec<LineInfo>) -> Vec<RefDef> {
+    let out = Vec.new<RefDef>()
+    let n = text.len()
+    let pos: u64 = 0
+    let in_fence = false
+    let fch: u8 = 0
+    let fwidth: u64 = 0
+    while pos < n {
+        let nl = next_nl(text, pos)
+        let end = if nl > pos && text.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        let p = fence_scan_start(text, pos, end)
+        if !in_fence {
+            let w = fence_open_at(text, p, end)
+            if w > 0 {
+                in_fence = true
+                fch = text.byte(p)
+                fwidth = w
+            } else {
+                let q = pos
+                let q2 = skip_container_prefix(text, q, end)
+                let rd = ref_def_at(text, q2, end)
+                if rd is .Some(d) { out.push(d) }
+            }
+        } else {
+            if fence_close_at(text, p, end, fch, fwidth) { in_fence = false }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn skip_container_prefix(text: str, from: u64, end: u64) -> u64 {
+    let p = from
+    loop {
+        let q = p
+        let sp: u64 = 0
+        while q < end && sp < 3u64 && is_space_byte(text.byte(q)) { q += 1u64; sp += 1u64 }
+        if q < end && text.byte(q) == '>' {
+            p = q + 1u64
+            if p < end && text.byte(p) == ' ' { p += 1u64 }
+            continue
+        }
+        return q
+    }
+}
+
+priv fn find_ref(e: Engine, label: str) -> Option<str> {
+    let k = normalize_label(label)
+    let i: u64 = 0
+    while i < e.refs.len() {
+        let r = e.refs[i]
+        if r.label == k { return .Some(r.dest.clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Inline parser
+// ---------------------------------------------------------------------------
+
+// (prev_ws, prev_p, next_ws, next_p) computed inline in scan
+
+priv fn parse_ref_tail(e: Engine, logical: str, label_start: u64, close: u64, to: u64) -> RefHit {
+    let label_inner = logical[label_start..close]
+    if close + 1u64 < to && logical.byte(close + 1u64) == '[' {
+        let j = close + 2u64
+        while j < to {
+            let b = logical.byte(j)
+            if b == '\\' && j + 1u64 < to { j += 2u64; continue }
+            if b == ']' { break }
+            if b == '[' { return RefHit { ok: false, total_end: 0, dest: "" } }
+            j += 1u64
+        }
+        if j >= to || logical.byte(j) != ']' { return RefHit { ok: false, total_end: 0, dest: "" } }
+        let inner2 = logical[close + 2u64..j]
+        let ref_label = inner2
+        if inner2.trim().is_empty() { ref_label = label_inner }
+        let d = find_ref(e, ref_label)
+        if d is .Some(u) {
+            return RefHit { ok: true, total_end: j + 1u64, dest: u }
+        }
+        return RefHit { ok: false, total_end: 0, dest: "" }
+    }
+    let d = find_ref(e, label_inner)
+    if d is .Some(u) {
+        return RefHit { ok: true, total_end: close + 1u64, dest: u }
+    }
+    RefHit { ok: false, total_end: 0, dest: "" }
+}
+
+priv fn push_spaces(mut out: str, n: u64) {
+    let k: u64 = 0
+    while k < n { out.push(" "); k += 1u64 }
+}
+
+priv fn decode_dest(src: str) -> str {
+    let out: str = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1u64 < n && is_punct_byte(src.byte(i + 1u64)) {
+            out.push(src[i + 1u64..i + 2u64])
+            i += 2u64
+            continue
+        }
+        if b == '&' {
+            // basic named and numeric entities
+            let semi = scan_to_byte(src, i + 1u64, n, ';')
+            if semi < n && semi - i <= 12u64 {
+                let ent = src[i + 1u64..semi]
+                let handled = true
+                if ent == "amp" { out.push("&") }
+                else if ent == "lt" { out.push("<") }
+                else if ent == "gt" { out.push(">") }
+                else if ent == "quot" { out.push("\"") }
+                else if ent == "apos" || ent == "#39" { out.push("'") }
+                else { handled = false }
+                if handled { i = semi + 1u64; continue }
+            }
+        }
+        let cl = char_len_at(src, i)
+        out.push(src[i..i + cl])
+        i += cl
+    }
+    out
+}
+
+priv fn dest_str(logical: str, ds: u64, de: u64) -> str {
+    decode_dest(logical[ds..de])
+}
+
+priv fn parse_inline_range(mut e: Engine, text: str, logical: str, mstart: Vec<u64>, mend: Vec<u64>, from: u64, to: u64, allow_links: bool) {
+    let stack = Vec.new<DelimEntry>()
+    let pairs = Vec.new<PairRec>()
+    let i = from
+    while i < to {
+        let b = logical.byte(i)
+        if b == '\\' {
+            if i + 1 < to && is_punct_byte(logical.byte(i + 1)) { i += 2 } else { i += 1 }
+            continue
+        }
+        if b == '`' {
+            let run: u64 = 0
+            while i + run < to && logical.byte(i + run) == '`' { run += 1 }
+            let j = i + run
+            let found: u64 = 0
+            while j < to {
+                if logical.byte(j) == '`' {
+                    let r: u64 = 0
+                    while j + r < to && logical.byte(j + r) == '`' { r += 1 }
+                    if r == run { found = j; break }
+                    j += r
+                    continue
+                }
+                j += 1
+            }
+            if found > 0 {
+                let lend = found + run
+                let r_start = mstart[i]
+                let r_end = mend[lend - 1]
+                let n: u64 = 0
+                while r_start + n < r_end && text.byte(r_start + n) == '`' { n += 1 }
+                inline_decoration(mut e, text, r_start, r_end, n, n, 4u64)
+                i = lend
+                continue
+            }
+            i += run
+            continue
+        }
+        if b == '<' {
+            let ai = autolink_at(logical, i, to)
+            if ai.ok {
+                let r_start = mstart[i]
+                let r_end = mend[ai.end_pos - 1u64]
+                let dest = logical[ai.dest_start..ai.dest_end].clone()
+                if e.collect_links {
+                    e.event_links.push(marklight.domain.LinkSpan.new(r_start, r_end, dest.clone()))
+                }
+                if e.active.enabled && r_end > r_start + 1u64 {
+                    e.out.links.push(marklight.domain.LinkSpan.new(r_start + 1u64, r_end - 1u64, dest.clone()))
+                }
+                i = ai.end_pos
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '*' || b == '_' || b == '~' {
+            let run: u64 = 0
+            while i + run < to && logical.byte(i + run) == b { run += 1 }
+            if b == '~' && run > 2u64 { i += run; continue }
+            let fl = flank_at(logical, i, i + run, from, to)
+            let prev_ws = fl.0
+            let next_ws = fl.1
+            let prev_p = fl.2
+            let next_p = fl.3
+            let left = !next_ws && (!next_p || prev_ws || prev_p)
+            let right = !prev_ws && (!prev_p || next_ws || next_p)
+            let can_open = false
+            let can_close = false
+            if b == '_' {
+                can_open = left && (!right || prev_p)
+                can_close = right && (!left || next_p)
+            } else {
+                can_open = left
+                can_close = right
+            }
+            let rem = run
+            if can_close {
+                let close_cursor = i
+                loop {
+                    if rem == 0u64 { break }
+                    // find nearest matching opener on stack
+                    let slen = stack.len()
+                    let found_idx: i64 = -1
+                    let k = slen
+                    while k > 0u64 {
+                        k -= 1
+                        let ent = stack[k]
+                        if ent.ch == b && ent.remaining > 0u64 {
+                            if b == '~' && (ent.orig_len != run || run > 2u64) { continue }
+                            let blocked = false
+                            if b != '~' {
+                                if (ent.can_close || can_open) && ((ent.orig_len + run) % 3u64 == 0u64) && !(ent.orig_len % 3u64 == 0u64 && run % 3u64 == 0u64) {
+                                    blocked = true
+                                }
+                            }
+                            if blocked { continue }
+                            found_idx = k.to_i64()
+                            break
+                        }
+                    }
+                    if found_idx < 0i64 { break }
+                    let idx = found_idx.to_u64()
+                    let ent = stack[idx]
+                    let use_len: u64 = 1
+                    if b == '~' { use_len = run }
+                    else if ent.remaining >= 2u64 && rem >= 2u64 { use_len = 2u64 }
+                    let o_end = ent.open_end
+                    let o_start = o_end - use_len
+                    let c_start = close_cursor
+                    let c_end = c_start + use_len
+                    let kind: u64 = 2u64
+                    if b == '~' { kind = 3u64 }
+                    else if use_len == 2u64 { kind = 1u64 }
+                    pairs.push(PairRec { kind: kind, open_start: o_start, open_end: o_end, close_start: c_start, close_end: c_end })
+                    // update opener in-place
+                    let new_rem = ent.remaining - use_len
+                    stack[idx].remaining = new_rem
+                    stack[idx].open_end = o_start
+                    // discard stack entries above idx
+                    while stack.len() > idx + 1u64 { let _ = stack.pop() ?? DelimEntry { ch: 0, orig_len: 0, remaining: 0, open_end: 0, can_close: false } }
+                    if new_rem == 0u64 { let _ = stack.pop() ?? DelimEntry { ch: 0, orig_len: 0, remaining: 0, open_end: 0, can_close: false } }
+                    close_cursor = c_end
+                    rem -= use_len
+                }
+                if b == '~' && rem == run {
+                    // an unmatched tilde run invalidates earlier tilde openers
+                    let kk = stack.len()
+                    while kk > 0u64 {
+                        kk -= 1u64
+                        if stack[kk].ch == '~' {
+                            stack[kk].remaining = 0u64
+                        }
+                    }
+                }
+                if rem > 0u64 && can_open {
+                    stack.push(DelimEntry { ch: b, orig_len: run, remaining: rem, open_end: i + run, can_close: can_close })
+                }
+            } else if can_open {
+                stack.push(DelimEntry { ch: b, orig_len: run, remaining: run, open_end: i + run, can_close: can_close })
+            }
+            i += run
+            continue
+        }
+        if b == '!' && i + 1 < to && logical.byte(i + 1) == '[' {
+            let ls = i + 2
+            let close = find_label_close(logical, ls, to)
+            let matched = false
+            let total_end: u64 = 0
+            let dest: str = ""
+            if close < to && close + 1 < to && logical.byte(close + 1) == '(' {
+                let di = parse_link_dest(text, logical, close + 1, to)
+                if di.ok {
+                    matched = true
+                    total_end = di.close_pos + 1u64
+                    dest = dest_str(logical, di.dest_start, di.dest_end)
+                }
+            } else if close < to {
+                let rh = parse_ref_tail(e, logical, ls, close, to)
+                if rh.ok {
+                    matched = true
+                    total_end = rh.total_end
+                    dest = rh.dest.clone()
+                }
+            }
+            if matched {
+                let r_start = mstart[i]
+                let r_end = mend[total_end - 1u64]
+                decorate_image(mut e, text, r_start, r_end, dest.clone())
+                if e.active.enabled {
+                    let alt = alt_text(logical, ls, close)
+                    let last_byte = r_end - 1u64
+                    let li = line_of(e.lines, last_byte)
+                    let line_end = e.lines[li].end
+                    e.out.images.push(marklight.domain.ImageEmbed.new(line_end, r_start, r_end, alt, dest.clone()))
+                }
+                i = total_end
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == '[' && allow_links {
+            let ls = i + 1
+            let close = find_label_close(logical, ls, to)
+            if close < to && close + 1 < to && logical.byte(close + 1) == '(' {
+                let di = parse_link_dest(text, logical, close + 1, to)
+                if di.ok {
+                    let r_start = mstart[i]
+                    let r_end = mend[di.close_pos]
+                    let dest = dest_str(logical, di.dest_start, di.dest_end)
+                    if e.collect_links {
+                        e.event_links.push(marklight.domain.LinkSpan.new(r_start, r_end, dest.clone()))
+                    }
+                    let le = label_end_byte(text, r_start, r_end)
+                    if e.active.enabled {
+                        if le is .Some(rel) {
+                            let l_start = r_start + 1
+                            let l_end = r_start + rel
+                            if l_end > l_start && l_end <= text.len() && text.is_char_boundary(l_start) && text.is_char_boundary(l_end) {
+                                e.out.links.push(marklight.domain.LinkSpan.new(l_start, l_end, dest.clone()))
+                            }
+                        }
+                    }
+                    if le is .Some(rel) {
+                        let right = r_end - (r_start + rel)
+                        inline_decoration(mut e, text, r_start, r_end, 1u64, right, 5u64)
+                    } else {
+                        let right = r_end - r_start - 1u64
+                        inline_decoration(mut e, text, r_start, r_end, 1u64, right, 5u64)
+                    }
+                    parse_inline_range(mut e, text, logical, mstart, mend, ls, close, false)
+                    i = di.close_pos + 1
+                    continue
+                }
+            }
+            if close < to {
+                let rh = parse_ref_tail(e, logical, ls, close, to)
+                if rh.ok {
+                    let r_start = mstart[i]
+                    let r_end = mend[rh.total_end - 1u64]
+                    let dest = rh.dest.clone()
+                    if e.collect_links {
+                        e.event_links.push(marklight.domain.LinkSpan.new(r_start, r_end, dest.clone()))
+                    }
+                    let le = label_end_byte(text, r_start, r_end)
+                    if e.active.enabled {
+                        if le is .Some(rel) {
+                            let l_start = r_start + 1
+                            let l_end = r_start + rel
+                            if l_end > l_start && l_end <= text.len() && text.is_char_boundary(l_start) && text.is_char_boundary(l_end) {
+                                e.out.links.push(marklight.domain.LinkSpan.new(l_start, l_end, dest.clone()))
+                            }
+                        }
+                    }
+                    parse_inline_range(mut e, text, logical, mstart, mend, ls, close, false)
+                    i = rh.total_end
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    // Emit matched delimiter pairs in source order, outer before inner.
+    if pairs.len() > 1u64 {
+        let ai: u64 = 1
+        while ai < pairs.len() {
+            let cur = pairs[ai]
+            let bi = ai
+            while bi > 0u64 {
+                let prev = pairs[bi - 1u64]
+                let greater = false
+                if cur.open_start < prev.open_start { greater = true }
+                else if cur.open_start == prev.open_start && cur.close_end > prev.close_end { greater = true }
+                if !greater { break }
+                pairs[bi] = prev
+                pairs[bi - 1u64] = cur
+                bi -= 1
+            }
+            ai += 1
+        }
+    }
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        let pr = pairs[pi]
+        let r_start = mstart[pr.open_start]
+        let r_end = mend[pr.close_end - 1]
+        if pr.kind == 1u64 {
+            inline_decoration(mut e, text, r_start, r_end, 2u64, 2u64, 1u64)
+        } else if pr.kind == 2u64 {
+            inline_decoration(mut e, text, r_start, r_end, 1u64, 1u64, 2u64)
+        } else if pr.kind == 3u64 {
+            let n: u64 = 1
+            if r_start + 1 < r_end && text.byte(r_start) == '~' && text.byte(r_start + 1) == '~' { n = 2 }
+            inline_decoration(mut e, text, r_start, r_end, n, n, 3u64)
+        }
+        pi += 1
+    }
+}
+
+priv fn build_logical(text: str, lines: Vec<LineInfo>, views: Vec<ViewLine>) -> (str, Vec<u64>, Vec<u64>, u64) {
+    let logical: str = ""
+    let ms = Vec.new<u64>()
+    let me = Vec.new<u64>()
+    let vi: u64 = 0
+    let vn = views.len()
+    while vi < vn {
+        let v = views[vi]
+        let a = v.cstart
+        let b = v.cend
+        if a > b { a = b }
+        if a < b {
+            logical.push(text[a..b])
+            let off = a
+            while off < b {
+                ms.push(off)
+                me.push(off + 1)
+                off += 1
+            }
+        }
+        if vi + 1 < vn {
+            let li = v.idx
+            let nl_start = lines[li].end
+            let nl_end = lines[li].next
+            logical.push("\n")
+            ms.push(nl_start)
+            me.push(nl_end)
+        }
+        vi += 1
+    }
+    let len = logical.len()
+    (logical, ms, me, len)
+}
+
+priv fn parse_inline_views(mut e: Engine, text: str, lines: Vec<LineInfo>, views: Vec<ViewLine>) {
+    if views.is_empty() { return }
+    let built = build_logical(text, lines, views)
+    let logical = built.0
+    let ms = built.1
+    let me = built.2
+    let len = built.3
+    if len > 0 {
+        parse_inline_range(mut e, text, logical, ms, me, 0u64, len, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive block parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_blocks(mut e: Engine, text: str, lines: Vec<LineInfo>, views: Vec<ViewLine>) {
+    let n = views.len()
+    let i: u64 = 0
+    while i < n {
+        let v = views[i]
+        if is_blank_view(text, v) { i += 1; continue }
+        if ref_def_line(text, v) { i += 1; continue }
+        let hk = html_block_kind(text, v)
+        if hk > 0u64 {
+            let j = i
+            if hk == 1u64 {
+                while j < n {
+                    if line_has_slice(text, views[j], "-->") { j += 1u64; break }
+                    j += 1u64
+                }
+            } else if hk == 2u64 {
+                while j < n {
+                    if line_has_slice(text, views[j], "?>") { j += 1u64; break }
+                    j += 1u64
+                }
+            } else if hk == 3u64 {
+                while j < n {
+                    if line_has_slice(text, views[j], ">") { j += 1u64; break }
+                    j += 1u64
+                }
+            } else if hk == 4u64 {
+                while j < n {
+                    if line_has_slice(text, views[j], "]]>") { j += 1u64; break }
+                    j += 1u64
+                }
+            } else if hk == 5u64 {
+                while j < n {
+                    if line_has_slice(text, views[j], "</script") || line_has_slice(text, views[j], "</pre") || line_has_slice(text, views[j], "</style") || line_has_slice(text, views[j], "</textarea") { j += 1u64; break }
+                    j += 1u64
+                }
+            } else {
+                while j < n && !is_blank_view(text, views[j]) { j += 1u64 }
+            }
+            i = j
+            continue
+        }
+        let bs_opt = detect_block_start(text, v)
+        let handled = false
+        if bs_opt is .Some(bs) {
+            let kind = bs.kind
+            if kind == 1u64 {
+                // fenced code block
+                let ch = bs.ch
+                let width = bs.aux
+                let r_start = bs.marker_start
+                let j = i + 1
+                let closing: i64 = -1
+                while j < n {
+                    let vj = views[j]
+                    let pj = skip_spaces(text, vj.cstart, vj.cend)
+                    if fence_close_at(text, pj, vj.cend, ch, width) {
+                        closing = j.to_i64()
+                        break
+                    }
+                    j += 1
+                }
+                let r_end = if closing >= 0i64 {
+                    lines[views[closing.to_u64()].idx].end
+                } else {
+                    lines[views[n - 1u64].idx].end
+                }
+                e.fences.push(marklight.domain.ByteRange.new(r_start, r_end))
+                decorate_fence(mut e, text, r_start, r_end, ch, width)
+                i = if closing >= 0i64 { closing.to_u64() + 1u64 } else { n }
+                handled = true
+            } else if kind == 2u64 {
+                let li = line_of(lines, bs.marker_start)
+                let line_end = lines[li].end
+                decorate_heading(mut e, text, bs.marker_start, bs.aux, line_end)
+                let hashes: u64 = 0
+                while bs.marker_start + hashes < line_end && text.byte(bs.marker_start + hashes) == '#' { hashes += 1u64 }
+                let body = if hashes == bs.aux { skip_spaces(text, bs.marker_start + hashes, line_end) } else { bs.marker_start }
+                if body < line_end {
+                    let hv = Vec.new<ViewLine>()
+                    hv.push(ViewLine { idx: v.idx, cstart: body, cend: line_end })
+                    parse_inline_views(mut e, text, lines, hv)
+                }
+                i += 1
+                handled = true
+            } else if kind == 3u64 {
+                let end = bs.marker_start + bs.marker_len
+                decorate_rule(mut e, text, bs.marker_start, end)
+                i += 1
+                handled = true
+            } else if kind == 4u64 {
+                // blockquote: gather consecutive quote/lazy lines
+                let first_i = i
+                let last_i = i
+                let inner_views = Vec.new<ViewLine>()
+                let j = i
+                let prev_blank = false
+                let prev_included = false
+                let can_lazy = false
+                while j < n {
+                    let vj = views[j]
+                    let pj = skip_spaces(text, vj.cstart, vj.cend)
+                    let is_quote = pj < vj.cend && text.byte(pj) == '>'
+                    if is_quote {
+                        let cs = pj + 1u64
+                        let qcs = cs
+                        if qcs < vj.cend && text.byte(qcs) == ' ' { qcs += 1u64 }
+                        if qcs < vj.cend && text.byte(qcs) == '\t' { qcs += 1u64 }
+                        let iv = ViewLine { idx: vj.idx, cstart: qcs, cend: vj.cend }
+                        inner_views.push(iv)
+                        last_i = j
+                        prev_blank = is_blank_view(text, iv)
+                        prev_included = true
+                        let ibs = detect_block_start(text, iv)
+                        let cl = !prev_blank
+                        if ibs is .Some(x) {
+                            if x.kind == 1u64 || x.kind == 2u64 || x.kind == 3u64 || x.kind == 7u64 { cl = false }
+                        }
+                        can_lazy = cl
+                        j += 1
+                        continue
+                    }
+                    if !is_blank_view(text, vj) && prev_included && !prev_blank && can_lazy {
+                        let hkl = html_block_kind(text, vj)
+                        if hkl > 0u64 && hkl < 7u64 { break }
+                        let qbs = detect_block_start(text, vj)
+                        if qbs is .None || (qbs is .Some(qb) && qb.kind == 7u64) {
+                            inner_views.push(ViewLine { idx: vj.idx, cstart: pj, cend: vj.cend, lazy: true })
+                            last_i = j
+                            j += 1
+                            continue
+                        }
+                    }
+                    break
+                }
+                let q_start = {
+                    let v0 = views[first_i]
+                    skip_spaces(text, v0.cstart, v0.cend)
+                }
+                let q_end = lines[views[last_i].idx].end
+                decorate_quote(mut e, text, q_start, q_end)
+                parse_blocks(mut e, text, lines, inner_views)
+                i = last_i + 1u64
+                handled = true
+            } else if kind == 5u64 || kind == 6u64 {
+                // list items at this level
+                let list_kind = kind
+                let j = i
+                while j < n {
+                    let vj = views[j]
+                    if is_blank_view(text, vj) { break }
+                    let bsj_opt = detect_block_start(text, vj)
+                    if bsj_opt is .None { break }
+                    let bsj = match bsj_opt {
+                        .Some(x) => x,
+                        .None => bs,
+                    }
+                    if bsj.kind != list_kind { break }
+                    let marker_start = bsj.marker_start
+                    decorate_item(mut e, text, marker_start)
+                    let after_marker = marker_start + bsj.marker_len
+                    let content_start = skip_spaces(text, after_marker, vj.cend)
+                    let w_cols = column_at(text, vj.cstart, content_start)
+                    let item_views = Vec.new<ViewLine>()
+                    item_views.push(ViewLine { idx: vj.idx, cstart: content_start, cend: vj.cend })
+                    let k = j + 1
+                    let prev_blank = false
+                    loop {
+                        if k >= n { break }
+                        let vk = views[k]
+                        if is_blank_view(text, vk) {
+                            item_views.push(ViewLine { idx: vk.idx, cstart: vk.cstart, cend: vk.cend })
+                            prev_blank = true
+                            k += 1
+                            continue
+                        }
+                        let ik = skip_indent_cols(text, vk.cstart, vk.cend)
+                        let pk = ik.0
+                        let indent = ik.1
+                        if indent >= w_cols {
+                            let cs = advance_cols(text, vk.cstart, vk.cend, w_cols)
+                            item_views.push(ViewLine { idx: vk.idx, cstart: cs, cend: vk.cend })
+                            prev_blank = false
+                            k += 1
+                            continue
+                        }
+                        if prev_blank { break }
+                        let hkl = html_block_kind(text, vk)
+                        if hkl > 0u64 && hkl < 7u64 { break }
+                        if interrupts_paragraph(text, vk) { break }
+                        item_views.push(ViewLine { idx: vk.idx, cstart: pk, cend: vk.cend, lazy: true })
+                        k += 1
+                    }
+                    parse_blocks(mut e, text, lines, item_views)
+                    j = k
+                    // continue only if next line is another item of same kind
+                    if j >= n { break }
+                    if !is_blank_view(text, views[j]) {
+                        if detect_block_start(text, views[j]) is .None { break }
+                    }
+                }
+                i = j
+                handled = true
+            } else if kind == 7u64 {
+                // indented code block: skip without inline decoration
+                let j = i + 1
+                while j < n {
+                    let vj = views[j]
+                    if is_blank_view(text, vj) { j += 1; continue }
+                    let pj = skip_spaces(text, vj.cstart, vj.cend)
+                    if pj - vj.cstart >= 4u64 { j += 1; continue }
+                    break
+                }
+                i = j
+                handled = true
+            }
+        }
+        if handled { continue }
+        // GFM pipe table
+        if i + 1u64 < n && has_unescaped_pipe(text, v.cstart, v.cend) && has_unescaped_pipe(text, views[i + 1u64].cstart, views[i + 1u64].cend) && table_delimiter_ok(text, views[i + 1u64]) {
+            process_table_row(mut e, text, lines, v)
+            let j = i + 2u64
+            while j < n {
+                let vj = views[j]
+                if is_blank_view(text, vj) { break }
+                if !has_unescaped_pipe(text, vj.cstart, vj.cend) { break }
+                if detect_block_start(text, vj) is .Some(_) { break }
+                process_table_row(mut e, text, lines, vj)
+                j += 1u64
+            }
+            i = j
+            continue
+        }
+        // paragraph / setext heading
+        let para = Vec.new<ViewLine>()
+        para.push(v)
+        let j = i + 1
+        let setext: u64 = 0
+        while j < n {
+            let vj = views[j]
+            if is_blank_view(text, vj) { break }
+            if !vj.lazy {
+                let lvl = setext_level(text, vj)
+                if lvl > 0u64 {
+                    setext = lvl
+                    j += 1
+                    break
+                }
+                if interrupts_paragraph(text, vj) { break }
+                let hk2 = html_block_kind(text, vj)
+                if hk2 > 0u64 && hk2 < 7u64 { break }
+            }
+            para.push(vj)
+            j += 1
+        }
+        if setext > 0u64 {
+            let v0 = para[0]
+            let h_start = skip_spaces(text, v0.cstart, v0.cend)
+            let first_line_end = lines[v0.idx].end
+            decorate_heading(mut e, text, h_start, setext, first_line_end)
+            para[0] = ViewLine { idx: v0.idx, cstart: h_start, cend: v0.cend }
+            parse_inline_views(mut e, text, lines, para)
+        } else {
+            parse_inline_views(mut e, text, lines, para)
+        }
+        i = j
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine construction / finalization
+// ---------------------------------------------------------------------------
+
+priv fn new_engine(move lines: Vec<LineInfo>, colors: marklight.domain.ThemeColors, active: ActiveLines, collect_links: bool, collect_images: bool) -> Engine {
+    Engine {
+        lines: lines,
+        active: active,
+        colors: colors,
+        out: marklight.domain.LiveDecorations.empty(),
+        fences: [],
+        collect_links: collect_links,
+        collect_images: collect_images,
+        event_links: [],
+        image_srcs: [],
+        refs: [],
+    }
+}
+
+priv fn finalize_decorations(mut e: Engine, text: str) -> marklight.domain.LiveDecorations {
+    if e.active.enabled {
+        let tasks = Vec.new<marklight.domain.LinkSpan>()
+        let ln = e.lines.len()
+        let li: u64 = 0
+        let fi: u64 = 0
+        while li < ln {
+            let line = e.lines[li]
+            let src = text[line.start..line.end]
+            let tm = task_marker(src, line.start)
+            if tm is .Some(marker) {
+                let bullet = marker.indent_end
+                let range_end = marker.marker_end
+                // skip fences whose end <= bullet
+                while fi < e.fences.len() && e.fences[fi].end <= bullet { fi += 1 }
+                let in_fence = false
+                if fi < e.fences.len() && marklight.domain.ByteRange.contains(e.fences[fi], bullet) { in_fence = true }
+                if !in_fence && range_end > bullet && range_end <= text.len() && text.is_char_boundary(bullet) && text.is_char_boundary(range_end) {
+                    let url = "task:${marker.marker_offset}"
+                    tasks.push(marklight.domain.LinkSpan.new(bullet, range_end, url))
+                }
+            }
+            li += 1
+        }
+        // keep inline links not overlapping tasks
+        let links = Vec.new<marklight.domain.LinkSpan>()
+        let k: u64 = 0
+        while k < e.out.links.len() {
+            let link = e.out.links[k].clone()
+            let keep = true
+            let ti: u64 = 0
+            while ti < tasks.len() {
+                let task = tasks[ti].clone()
+                if task.end > link.start && task.start < link.end { keep = false; break }
+                ti += 1
+            }
+            if keep { links.push(link) }
+            k += 1
+        }
+        let ti: u64 = 0
+        while ti < tasks.len() {
+            links.push(tasks[ti].clone())
+            ti += 1
+        }
+        // stable insertion sort by start
+        let ai: u64 = 1
+        while ai < links.len() {
+            let cur = links[ai].clone()
+            let bi = ai
+            while bi > 0u64 {
+                let prev = links[bi - 1u64].clone()
+                if cur.start >= prev.start { break }
+                links[bi] = prev.clone()
+                links[bi - 1u64] = cur.clone()
+                bi -= 1
+            }
+            ai += 1
+        }
+        // drop overlaps sequentially
+        let kept_links = Vec.new<marklight.domain.LinkSpan>()
+        let last: u64 = 0
+        let li2: u64 = 0
+        while li2 < links.len() {
+            let link = links[li2].clone()
+            if link.start >= last {
+                let lend = link.end
+                kept_links.push(link)
+                last = lend
+            }
+            li2 += 1
+        }
+        e.out.links = kept_links
+        // dedup adjacent identical image ranges
+        let kept_images = Vec.new<marklight.domain.ImageEmbed>()
+        let ii: u64 = 0
+        while ii < e.out.images.len() {
+            let img = e.out.images[ii].clone()
+            let dup = false
+            if ii > 0u64 && kept_images.len() > 0u64 {
+                let prev = kept_images[kept_images.len() - 1u64].clone()
+                if prev.start == img.start && prev.end == img.end { dup = true }
+            }
+            if !dup { kept_images.push(img) }
+            ii += 1
+        }
+        e.out.images = kept_images
+    }
+    // replacements sort by start (stable insertion) and keep non-overlapping
+    let repls = Vec.new<marklight.domain.Replacement>()
+    let ri: u64 = 0
+    while ri < e.out.replacements.len() {
+        let cur = e.out.replacements[ri].clone()
+        let bi = ri
+        while bi > 0u64 {
+            let prev = repls[bi - 1u64].clone()
+            if cur.start >= prev.start { break }
+            repls[bi - 1u64] = prev
+            bi -= 1
+        }
+        // insertion sort directly into repls would need capacity; build sorted copy simply
+        repls.push(cur)
+        ri += 1
+    }
+    // stable sort repls by start using insertion
+    let ai: u64 = 1
+    while ai < repls.len() {
+        let cur = repls[ai].clone()
+        let bi = ai
+        while bi > 0u64 {
+            let prev = repls[bi - 1u64].clone()
+            if cur.start >= prev.start { break }
+            repls[bi] = prev.clone()
+            repls[bi - 1u64] = cur.clone()
+            bi -= 1
+        }
+        ai += 1
+    }
+    let kept_repls = Vec.new<marklight.domain.Replacement>()
+    let end: u64 = 0
+    let rk: u64 = 0
+    while rk < repls.len() {
+        let r = repls[rk].clone()
+        if r.start >= end {
+            let rend = r.end
+            kept_repls.push(r)
+            end = rend
+        }
+        rk += 1
+    }
+    // conceal sort by start and filter against replacements and prior conceal
+    let con = Vec.new<marklight.domain.ByteRange>()
+    let ci: u64 = 0
+    while ci < e.out.conceal.len() {
+        con.push(e.out.conceal[ci])
+        ci += 1
+    }
+    let ai2: u64 = 1
+    while ai2 < con.len() {
+        let cur = con[ai2]
+        let bi = ai2
+        while bi > 0u64 {
+            let prev = con[bi - 1u64]
+            if cur.start >= prev.start { break }
+            con[bi] = prev
+            con[bi - 1u64] = cur
+            bi -= 1
+        }
+        ai2 += 1
+    }
+    let kept_con = Vec.new<marklight.domain.ByteRange>()
+    let cend: u64 = 0
+    let ci2: u64 = 0
+    let rp: u64 = 0
+    while ci2 < con.len() {
+        let c = con[ci2]
+        while rp < kept_repls.len() && kept_repls[rp].end <= c.start { rp += 1 }
+        let keep = true
+        if c.start < cend { keep = false }
+        else if rp < kept_repls.len() && kept_repls[rp].start < c.end { keep = false }
+        if keep {
+            kept_con.push(c)
+            cend = c.end
+        }
+        ci2 += 1
+    }
+    e.out.replacements = kept_repls
+    e.out.conceal = kept_con
+    e.out.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+pub fn compute_raw_spans(text: str, colors: marklight.domain.ThemeColors) -> Vec<marklight.domain.StyleSpan> {
+    let lines = split_lines(text)
+    let active = ActiveLines { enabled: false, start: 0, end: 0 }
+    let e = new_engine(move lines, colors, active, false, false)
+    e.refs = collect_ref_defs(text, e.lines)
+    let views = Vec.new<ViewLine>()
+    let ln = e.lines.len()
+    let i: u64 = 0
+    while i < ln {
+        views.push(ViewLine { idx: i, cstart: e.lines[i].start, cend: e.lines[i].end })
+        i += 1
+    }
+    parse_blocks(mut e, text, e.lines, views)
+    let out = finalize_decorations(mut e, text)
+    out.spans
+}
+
+pub fn compute_live_decorations(text: str, active_start: u64, active_end: u64, colors: marklight.domain.ThemeColors) -> marklight.domain.LiveDecorations {
+    if text.len() > 4294967295u64 {
+        return marklight.domain.LiveDecorations.empty()
+    }
+    let lines = split_lines(text)
+    let active = ActiveLines { enabled: true, start: active_start, end: active_end }
+    let e = new_engine(move lines, colors, active, false, false)
+    e.refs = collect_ref_defs(text, e.lines)
+    let ln = e.lines.len()
+    let views = Vec.new<ViewLine>()
+    let i: u64 = 0
+    while i < ln {
+        views.push(ViewLine { idx: i, cstart: e.lines[i].start, cend: e.lines[i].end })
+        i += 1
+    }
+    parse_blocks(mut e, text, e.lines, views)
+    finalize_decorations(mut e, text)
+}
+
+pub fn task_checkbox_at_byte(text: str, byte_offset: u64) -> Option<TaskMarker> {
+    if byte_offset >= text.len() { return .None }
+    let start = last_nl_before(text, byte_offset)
+    let nl = next_nl(text, start)
+    let line_end = nl
+    if line_end > start && text.byte(line_end - 1) == '\r' { line_end -= 1 }
+    let tm = task_marker(text[start..line_end], start)
+    if tm is .Some(marker) {
+        let bullet = marker.indent_end
+        let marker_len = marker.marker_end - bullet
+        if byte_offset < bullet || byte_offset >= bullet + marker_len { return .None }
+        if fenced_at(text, byte_offset) { return .None }
+        return .Some(TaskMarker {
+            checked: !marker.checked,
+            marker_offset: marker.marker_offset,
+            marker_end: marker.marker_end,
+            bullet: marker.bullet,
+            indent_end: marker.indent_end,
+        })
+    }
+    .None
+}
+
+pub fn toggle_task_checkbox(text: str, marker_offset: u64, checked: bool) -> Option<str> {
+    let n = text.len()
+    if marker_offset >= n || n - marker_offset < 3u64 { return .None }
+    if text.byte(marker_offset) != '[' || text.byte(marker_offset + 2) != ']' { return .None }
+    let mid = text.byte(marker_offset + 1)
+    if !(mid == ' ' || mid == 'x' || mid == 'X' || mid == '~') { return .None }
+    let out = text[0..marker_offset + 1].clone()
+    if checked { out.push("x") } else { out.push(" ") }
+    out.push(text[marker_offset + 2..n])
+    .Some(out)
+}
+
+pub fn task_enter(text: str, sel_start: u64, sel_end: u64) -> Option<TaskEnterEdit> {
+    let len = text.len()
+    let s0 = sel_start
+    if s0 > len { s0 = len }
+    let start = text.floor_char_boundary(s0)
+    let end_raw = sel_end
+    if end_raw < start { end_raw = start }
+    if end_raw > len { end_raw = len }
+    let end = text.floor_char_boundary(end_raw)
+    let line_start = last_nl_before(text, start)
+    let line_end = next_nl(text, start)
+    let content_end = line_end
+    if content_end > line_start && text.byte(content_end - 1) == '\r' { content_end -= 1 }
+    if end > content_end { return .None }
+    let src = text[line_start..content_end]
+    let indent: u64 = 0
+    while indent < src.len() && is_space_byte(src.byte(indent)) { indent += 1 }
+    let bullet = line_start + indent
+    let tm_opt = task_marker(text[bullet..content_end], bullet)
+    if tm_opt is .None { return .None }
+    let marker = match tm_opt { .Some(x) => x, .None => return .None }
+    let bracket = marker.marker_offset
+    let marker_end = marker.marker_end
+    if start < marker_end || fenced_at(text, bracket) { return .None }
+    let tail = text[marker_end..content_end]
+    if tail.trim().is_empty() {
+        return .Some(TaskEnterEdit { replace_start: line_start, replace_end: content_end, insert: "", caret: line_start })
+    }
+    let before_box = text[line_start..bracket]
+    let insert = "\n${before_box}[ ] "
+    let caret = start + insert.len()
+    .Some(TaskEnterEdit { replace_start: start, replace_end: end, insert: insert, caret: caret })
+}
+
+pub fn link_at_byte(text: str, byte_offset: u64) -> Option<str> {
+    if byte_offset >= text.len() { return .None }
+    let lines = split_lines(text)
+    let active = ActiveLines { enabled: false, start: 0, end: 0 }
+    let e = new_engine(move lines, marklight.domain.ThemeColors.default(), active, true, false)
+    e.refs = collect_ref_defs(text, e.lines)
+    let ln = e.lines.len()
+    let views = Vec.new<ViewLine>()
+    let i: u64 = 0
+    while i < ln {
+        views.push(ViewLine { idx: i, cstart: e.lines[i].start, cend: e.lines[i].end })
+        i += 1
+    }
+    parse_blocks(mut e, text, e.lines, views)
+    let k: u64 = 0
+    while k < e.event_links.len() {
+        let link = e.event_links[k]
+        if byte_offset >= link.start && byte_offset < link.end {
+            return .Some(link.url.clone())
+        }
+        k += 1
+    }
+    .None
+}
+
+pub fn image_sources(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !text.contains("![") { return out }
+    let lines = split_lines(text)
+    let active = ActiveLines { enabled: false, start: 0, end: 0 }
+    let e = new_engine(move lines, marklight.domain.ThemeColors.default(), active, false, true)
+    e.refs = collect_ref_defs(text, e.lines)
+    let ln = e.lines.len()
+    let views = Vec.new<ViewLine>()
+    let i: u64 = 0
+    while i < ln {
+        views.push(ViewLine { idx: i, cstart: e.lines[i].start, cend: e.lines[i].end })
+        i += 1
+    }
+    parse_blocks(mut e, text, e.lines, views)
+    return e.image_srcs
+}
+
+// ---------------------------------------------------------------------------
+// Display mapping for Preview links
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DispSpan {
+    priv mstart: u64,
+    priv mend: u64,
+    priv dstart: u64,
+    priv dend: u64,
+}
+
+@derive(Copy)
+priv struct SortRange {
+    priv start: u64,
+    priv end: u64,
+    priv dlen: u64,
+}
+
+priv fn map_model_byte(spans: Vec<DispSpan>, model_len: u64, model_byte: u64, is_end: bool) -> u64 {
+    let m = model_byte
+    if m > model_len { m = model_len }
+    let n = spans.len()
+    if n == 0u64 { return m }
+    // partition point
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let sp = spans[mid]
+        let pred = false
+        if is_end {
+            pred = sp.mend <= m
+        } else {
+            pred = sp.mend < m || (sp.mend == m && sp.mstart < m)
+        }
+        if pred { lo = mid + 1 } else { hi = mid }
+    }
+    let idx = lo
+    if idx < n {
+        let sp = spans[idx]
+        if (m > sp.mstart && m < sp.mend) || (m == sp.mstart && sp.mstart == sp.mend) {
+            if is_end { return sp.dend } else { return sp.dstart }
+        }
+    }
+    if idx > 0u64 {
+        let sp = spans[idx - 1u64]
+        return sp.dend + (m - sp.mend)
+    }
+    m
+}
+
+pub fn map_links_to_display(links: Vec<marklight.domain.LinkSpan>, conceal: Vec<marklight.domain.ByteRange>, replacements: Vec<marklight.domain.Replacement>) -> Vec<marklight.domain.LinkSpan> {
+    let out = Vec.new<marklight.domain.LinkSpan>()
+    if links.is_empty() { return out }
+    // infer model length as max end over all inputs
+    let model_len: u64 = 0
+    let i: u64 = 0
+    while i < links.len() {
+        if links[i].end > model_len { model_len = links[i].end }
+        i += 1
+    }
+    i = 0
+    while i < conceal.len() {
+        if conceal[i].end > model_len { model_len = conceal[i].end }
+        i += 1
+    }
+    i = 0
+    while i < replacements.len() {
+        if replacements[i].end > model_len { model_len = replacements[i].end }
+        i += 1
+    }
+    let sorted = Vec.new<SortRange>()
+    i = 0
+    while i < conceal.len() {
+        let s = conceal[i].start
+        let e = conceal[i].end
+        if s > model_len { s = model_len }
+        if e > model_len { e = model_len }
+        if s < e { sorted.push(SortRange { start: s, end: e, dlen: 0 }) }
+        i += 1
+    }
+    i = 0
+    while i < replacements.len() {
+        let s = replacements[i].start
+        let e = replacements[i].end
+        if s > model_len { s = model_len }
+        if e > model_len { e = model_len }
+        if s < e { sorted.push(SortRange { start: s, end: e, dlen: replacements[i].text.len() }) }
+        i += 1
+    }
+    // sort by (start, end, dlen != 0)
+    let ai: u64 = 1
+    while ai < sorted.len() {
+        let cur = sorted[ai]
+        let cur_b = cur.dlen != 0u64
+        let bi = ai
+        while bi > 0u64 {
+            let prev = sorted[bi - 1u64]
+            let prev_b = prev.dlen != 0u64
+            let greater = false
+            if cur.start < prev.start { greater = true }
+            else if cur.start == prev.start && cur.end < prev.end { greater = true }
+            else if cur.start == prev.start && cur.end == prev.end && !cur_b && prev_b { greater = true }
+            if !greater { break }
+            sorted[bi] = prev
+            sorted[bi - 1u64] = cur
+            bi -= 1
+        }
+        ai += 1
+    }
+    let spans = Vec.new<DispSpan>()
+    let model_pos: u64 = 0
+    let display_pos: u64 = 0
+    let si: u64 = 0
+    while si < sorted.len() {
+        let r = sorted[si]
+        if r.start < model_pos { si += 1; continue }
+        if r.dlen == 0u64 && spans.len() > 0u64 {
+            let last = spans[spans.len() - 1u64]
+            if last.dstart == last.dend && r.start <= last.mend {
+                let new_end = last.mend
+                if r.end > new_end { new_end = r.end }
+                spans[spans.len() - 1u64] = DispSpan { mstart: last.mstart, mend: new_end, dstart: last.dstart, dend: last.dend }
+                model_pos = new_end
+                si += 1
+                continue
+            }
+        }
+        display_pos += r.start - model_pos
+        let ds = display_pos
+        display_pos = ds + r.dlen
+        spans.push(DispSpan { mstart: r.start, mend: r.end, dstart: ds, dend: display_pos })
+        model_pos = r.end
+        si += 1
+    }
+    let li: u64 = 0
+    while li < links.len() {
+        let link = links[li].clone()
+        let start = map_model_byte(spans, model_len, link.start, false)
+        let end = map_model_byte(spans, model_len, link.end, true)
+        if start < end {
+            out.push(marklight.domain.LinkSpan.new(start, end, link.url.clone()))
+        }
+        li += 1
+    }
+    out
+}
