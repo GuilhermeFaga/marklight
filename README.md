@@ -2,23 +2,24 @@
 
 # Marklight (Blood)
 
-Minimal, lightweight Markdown notepad rewritten in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`) using `pkg/ui`, `pkg/md`, and `pkg/toml`.
+Minimal, lightweight Markdown notepad rewritten in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`) using `pkg/md`, `pkg/toml`, and a zero-Vulkan Wayland `wl_shm` + FreeType2 CPU host (`native/wl_shm_host.c`).
 
 ## Features
 
 - Collapsible recent files sidebar sorted by modification time.
 - Archive ("settled") flow backed by config metadata without moving files on disk.
 - Switchable `Raw`, `Preview` (Obsidian-style live preview), and `Read` modes per tab.
+- Virtualized O(visible lines) editor with single-pass O(N) `DecorCache` for instant opening and scrolling of 256 KiB+ notes.
 - Base16 YAML themes (8 built-in schemes plus drop-in files in `~/.config/marklight/themes/`), WCAG contrast remediation, and read-only Omarchy desktop theme adaptation (Quattro `.lua` and Classic `.conf`).
 - Configurable base folder (default `~/Documents/Marklight`).
 - Multi-tab editing with transient blank drafts, 500 ms idle autosave, atomic file writes, rename/collision validation, and keyboard shortcuts.
-- Headless E2E test coverage across all modules (`131` tests, including `14` `pkg/ui` `FakeShell`/`Scene` tests).
+- Headless E2E test coverage across all modules (`134` tests, including `17` UI tests covering 256 KiB virtualization).
 
 ## Requirements
 
 - Blood toolchain `0.0.21` (`~/.blood/bin/blood`)
 - Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`)
-- On Linux desktop hosts, opening a native GUI window via `pkg/ui` requires Wayland/XCB/xkbcommon/HarfBuzz development headers, `wgpu-native` v29, and a Vulkan driver. Without those headers, `marklight` still compiles and passes all headless tests (`ui.FakeShell`), while launching the GUI exits with code `2`.
+- Zero compile-time desktop `-dev` headers and zero GPU/Vulkan/wgpu dependencies. On Linux Wayland desktops, `libwayland-client.so.0`, `libxkbcommon.so.0`, and `libfreetype.so.6` are loaded dynamically via `dlopen` only when opening a window; without an active Wayland display, launching the GUI exits cleanly with code `2`.
 
 ## Build and test
 
@@ -29,6 +30,22 @@ blood test src/domain_tests.blood src/markdown_tests.blood src/storage_tests.blo
 blood build --release --opt 3 --lto thin -o marklight
 ./marklight --version
 ```
+
+## Live desktop GUI benchmark (Wayland / Hyprland)
+
+Measured on `omarchy-faga` (Intel Core Ultra 5 125H, 15 GiB RAM, Hyprland 0.57.2 / Wayland), 3 alternating launches per profile (`t=6s`, isolated `XDG_CONFIG_HOME`), comparing installed Rust `marklight` (26.69 MiB, Rune CPU-first) vs Blood `wl_shm` (1.30 MiB):
+
+| Profile / Metric | Rust (`marklight`) | Blood `wl_shm` (`marklight-blood`) | Ratio |
+|---|---:|---:|---:|
+| Installed GUI binary | 26.69 MiB | **1.30 MiB** (1,365,400 B) | **20.5x smaller** |
+| Release build (cold / warm) | 172.0 s (cached deps) | **10.27 s / 0.30 s** | **16.7x faster** |
+| Idle USS (private RAM) | 26.82 MiB (26.43–26.98) | **3.27 MiB** (3.20–3.27) | **8.2x less** |
+| Idle PSS / RSS | 30.05 / 38.58 MiB | **5.01 / 12.15 MiB** | **6.0x / 3.2x less** |
+| Idle Threads / CPU@6s | 12 / 6.4% | **1 / 0.1%** | **12x fewer threads** |
+| 256 KiB Preview USS | 106.28 MiB (106.28–106.46) | **7.52 MiB** (7.45–7.52) | **14.1x less** |
+| 256 KiB Preview PSS / RSS | 110.25 / 119.88 MiB | **9.30 / 16.57 MiB** | **11.9x / 7.2x less** |
+| 256 KiB Time-to-map | 2,128.3 ms (2,086.5–2,715.9) | **64.7 ms** (64.4–65.0) | **32.9x faster** |
+| 256 KiB CPU@6s | 82.5% | **0.4%** | **~200x less CPU** |
 
 ## Shortcuts
 
