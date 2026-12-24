@@ -55,11 +55,11 @@ Idle/Preview RSS includes the 9.04 MiB physical `1368x1692` ARGB8888 `wl_shm` su
 - `Ctrl+B` toggle sidebar, `Ctrl+E` cycle mode (`Raw` / `Preview` / `Read`), `Ctrl+Shift+A` archive or restore active note.
 - `Ctrl+S` save now (autosaves after 500 ms idle), `F2` rename note, `Ctrl+,` settings, `Esc` dismiss overlay or toast.
 
-## Benchmark vs Rust (`main` @ `20efae8`)
+## Benchmark vs Rust (`rust` @ `20efae8`)
 
 Measured on Linux x86_64 (4 cores, Ubuntu 24.04.5 LTS), `rustc 1.99.1` (`opt-level = 3`, `lto = "thin"`, `strip = "debuginfo"`) vs `blood 0.0.21` (`--release --opt 3 --lto thin`), 5 interleaved alternating runs per workload (`errors = 0` on every run):
 
-| Metric / Workload | Rust (`main`) | Blood (`feat/blood-rewrite`) | Ratio (Rust / Blood) | Limiter |
+| Metric / Workload | Rust (`rust`) | Blood (`main`) | Ratio (Rust / Blood) | Limiter |
 |---|---:|---:|---:|---|
 | Full app release binary | 64.8 MiB (67,934,016 B) | 2.46 MiB (2,574,720 B) | **26.4x smaller** | static deps (`rune`/`wgpu` vs `pkg/ui`) |
 | Release build time | 172.0 s (cached deps) | 23.38 s cold / 0.78 s warm | **7.4x faster cold** | compiler + LTO |
