@@ -310,8 +310,8 @@ typedef struct XkbApi {
     struct xkb_state *(*state_new)(struct xkb_keymap *keymap);
     void (*state_unref)(struct xkb_state *state);
     int (*state_update_mask)(struct xkb_state *state, uint32_t depressed, uint32_t latched,
-                             uint32_t locked, uint32_t layout_0, uint32_t layout_1,
-                             uint32_t layout_2, uint32_t layout_3, uint32_t group);
+                             uint32_t locked, uint32_t depressed_layout,
+                             uint32_t latched_layout, uint32_t locked_layout);
     uint32_t (*state_key_get_one_sym)(struct xkb_state *state, uint32_t keycode);
     uint32_t (*state_key_get_utf32)(struct xkb_state *state, uint32_t keycode);
     int (*state_mod_name_is_active)(struct xkb_state *state, const char *name, int type);
@@ -710,6 +710,10 @@ static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t ml_host_now_ms(void) {
+    return now_ns() / 1000000ull;
 }
 
 static void push_event(MlHost *h, uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
@@ -1866,7 +1870,7 @@ static void kbd_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial,
     repeat_cancel(h);
     if (h->xkb.compose_state_reset && h->compose_state) h->xkb.compose_state_reset(h->compose_state);
     if (h->xkb_state)
-        (void)h->xkb.state_update_mask(h->xkb_state, 0, 0, 0, 0, 0, 0, 0, 0);
+        (void)h->xkb.state_update_mask(h->xkb_state, 0, 0, 0, 0, 0, 0);
 }
 
 static int32_t named_key_code(uint32_t sym) {
@@ -1885,6 +1889,35 @@ static int32_t named_key_code(uint32_t sym) {
         case 0xff55u: return 12; /* Page_Up */
         case 0xff56u: return 13; /* Page_Down */
         case 0xffbfu: return 14; /* F2 */
+        case 0xff96u: return 6;  /* KP_Left */
+        case 0xff98u: return 7;  /* KP_Right */
+        case 0xff97u: return 8;  /* KP_Up */
+        case 0xff99u: return 9;  /* KP_Down */
+        case 0xff95u: return 10; /* KP_Home */
+        case 0xff9cu: return 11; /* KP_End */
+        case 0xff9au: return 12; /* KP_Page_Up */
+        case 0xff9bu: return 13; /* KP_Page_Down */
+        case 0xff9fu: return 2;  /* KP_Delete */
+        default: return 0;
+    }
+}
+
+static int32_t evdev_named_key_code(uint32_t key) {
+    switch (key) {
+        case KEY_BACKSPACE: return 1;
+        case KEY_DELETE: return 2;
+        case KEY_ENTER: case KEY_KPENTER: return 3;
+        case KEY_ESC: return 4;
+        case KEY_TAB: return 5;
+        case KEY_LEFT: return 6;
+        case KEY_RIGHT: return 7;
+        case KEY_UP: return 8;
+        case KEY_DOWN: return 9;
+        case KEY_HOME: return 10;
+        case KEY_END: return 11;
+        case KEY_PAGEUP: return 12;
+        case KEY_PAGEDOWN: return 13;
+        case KEY_F2: return 14;
         default: return 0;
     }
 }
@@ -1920,7 +1953,7 @@ static void kbd_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
                     uint32_t time_ms, uint32_t key, uint32_t state) {
     (void)keyboard; (void)time_ms;
     MlHost *h = (MlHost *)data;
-    if (!h || !h->xkb_state) return;
+    if (!h) return;
     h->input_serial = serial;
     if (state == 0u) {
         if (h->repeat_active && h->repeat_key == key) repeat_cancel(h);
@@ -1928,11 +1961,21 @@ static void kbd_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
     }
     if (state != 1u) return;
 
+    if (!h->xkb_state) {
+        int32_t named = evdev_named_key_code(key);
+        if (named != 0) {
+            push_event(h, 7u, 0u, named, 0);
+            repeat_start(h, key, 7u, 0u, named);
+        }
+        return;
+    }
+
     uint32_t kc = key + 8u;
     uint32_t sym = h->xkb.state_key_get_one_sym(h->xkb_state, kc);
     uint32_t mods = current_mods(h);
 
     int32_t named = named_key_code(sym);
+    if (named == 0) named = evdev_named_key_code(key);
     if (named != 0) {
         push_event(h, 7u, mods, named, 0);
         repeat_start(h, key, 7u, mods, named);
@@ -1993,7 +2036,7 @@ static void kbd_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t ser
     (void)keyboard; (void)serial;
     MlHost *h = (MlHost *)data;
     if (h && h->xkb_state)
-        (void)h->xkb.state_update_mask(h->xkb_state, depressed, latched, locked, 0, 0, 0, 0, group);
+        (void)h->xkb.state_update_mask(h->xkb_state, depressed, latched, locked, 0, 0, group);
 }
 
 static void kbd_repeat_info(void *data, struct wl_keyboard *keyboard, int32_t rate, int32_t delay) {
@@ -2619,20 +2662,6 @@ static MlGlyph *glyph_get(MlHost *h, uint32_t cp, uint32_t size_q, uint8_t face)
                         (uint16_t)len, off);
 }
 
-static int32_t face_ascender_px(void *ftface) {
-    if (!ftface) return -1;
-    MlFTFacePrefix *fp = (MlFTFacePrefix *)ftface;
-    if (fp->size) {
-        MlFTSizePrefix *sp = (MlFTSizePrefix *)fp->size;
-        long a = sp->metrics.ascender;
-        if (a > 0) {
-            long px = (a + 32) >> 6;
-            if (px > 0 && px < 1024) return (int32_t)px;
-        }
-    }
-    return -1;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Built-in 8x16 fallback bitmap font                                         */
 /* -------------------------------------------------------------------------- */
@@ -2788,7 +2817,7 @@ static void draw_fallback_glyph(MlHost *h, uint32_t cp, int32_t *pen_fx, int32_t
         int32_t gw = (int32_t)adv;
         int32_t gh = (int32_t)(size_q / 64u);
         if (gh < 1) gh = 1;
-        int32_t y = baseline - gh;
+        int32_t y = baseline - (int32_t)(((int64_t)gh * 14 + 8) / 16); /* bitmap baseline is row 14 */
         if (clip.w > 0 && clip.h > 0) {
             for (int32_t dy = 0; dy < gh; dy++) {
                 int32_t sy = (int32_t)(((int64_t)dy * 16) / gh);
@@ -3380,13 +3409,17 @@ void ml_host_draw_icon(uint64_t host, uint32_t icon_id, int32_t x, int32_t y,
     if (unit <= 0.0) return;
     switch (icon_id) {
         case 1u: { /* Plus */
-            static const double p[] = { 8, 3.25, 8, 12.75, 3.25, 8, 12.75, 8 };
-            icon_stroke(h, ox, oy, unit, p, 4, 1.5, argb);
+            static const double p1[] = { 8, 3.25, 8, 12.75 };
+            static const double p2[] = { 3.25, 8, 12.75, 8 };
+            icon_stroke(h, ox, oy, unit, p1, 2, 1.5, argb);
+            icon_stroke(h, ox, oy, unit, p2, 2, 1.5, argb);
             break;
         }
         case 2u: { /* Close */
-            static const double p[] = { 4, 4, 12, 12, 12, 4, 4, 12 };
-            icon_stroke(h, ox, oy, unit, p, 4, 1.5, argb);
+            static const double p1[] = { 4, 4, 12, 12 };
+            static const double p2[] = { 12, 4, 4, 12 };
+            icon_stroke(h, ox, oy, unit, p1, 2, 1.5, argb);
+            icon_stroke(h, ox, oy, unit, p2, 2, 1.5, argb);
             break;
         }
         case 3u: { /* SidebarLeft */
@@ -3508,6 +3541,23 @@ int32_t ml_host_hit_char(uint64_t host, const uint8_t *utf8, uint64_t len,
     return best_off;
 }
 
+/* Physical cap height in pixels for the requested size/face. */
+static int32_t face_cap_height_px(MlHost *h, uint32_t size_q, uint8_t face, int use_ft) {
+    double em_px = (double)size_q / 64.0;
+    if (use_ft && h) {
+        const MlGlyph *g = glyph_get(h, 'H', size_q, face);
+        if (!g) g = glyph_get(h, 'A', size_q, face);
+        if (g) {
+            double top = (double)g->top;
+            if (top >= em_px * 0.45 && top <= em_px * 0.95)
+                return (int32_t)lround(top);
+        }
+    }
+    int32_t fb = (int32_t)lround(em_px * 0.71);
+    if (fb < 1) fb = 1;
+    return fb;
+}
+
 int32_t ml_host_draw_text(uint64_t host, int32_t x, int32_t y, const uint8_t *utf8,
                           uint64_t len, float size_px, uint32_t face, uint32_t fg_argb) {
     MlHost *h = (MlHost *)(uintptr_t)host;
@@ -3522,17 +3572,10 @@ int32_t ml_host_draw_text(uint64_t host, int32_t x, int32_t y, const uint8_t *ut
         return fx_to_logical(pen, scale120);
     }
 
-    int32_t asc_px = -1;
-    if (use_ft) {
-        void *primary = h->faces[face] ? h->faces[face] : h->faces[0];
-        if (primary) {
-            if (h->ft.set_char_size(primary, 0, (long)size_q, 72u, 72u) == 0)
-                asc_px = face_ascender_px(primary);
-        }
-    }
-    if (asc_px <= 0)
-        asc_px = (int32_t)lround((double)size_q / 64.0 * 0.8);
-    double baseline_f = (double)y * s + (double)asc_px;
+    double em_px = (double)size_q / 64.0;
+    int32_t cap_px = face_cap_height_px(h, size_q, (uint8_t)face, use_ft);
+    (void)use_ft;
+    double baseline_f = (double)y * s + 0.5 * (em_px + (double)cap_px);
     int32_t baseline = (int32_t)lround(baseline_f);
     int64_t pen_fx = (int64_t)lround((double)x * s * 64.0);
     uint32_t sa = fg_argb >> 24;

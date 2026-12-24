@@ -229,6 +229,73 @@ priv fn frame_has_text(s: UiSession, needle: str) -> bool {
     false
 }
 
+priv fn frame_caret_op(s: UiSession, accent_argb: u32) -> Option<(i32, i32, i32)> {
+    for op in s.frame.ops {
+        match op {
+            .Fill { x, y, w, h, fill, .. } => {
+                if w == 2 && h >= 12 && fill == accent_argb {
+                    return .Some((x, y, h))
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn frame_caret_count(s: UiSession, accent_argb: u32) -> u64 {
+    let count: u64 = 0u64
+    for op in s.frame.ops {
+        match op {
+            .Fill { w, h, fill, .. } => {
+                if w == 2 && h >= 12 && fill == accent_argb {
+                    count += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+priv fn frame_bullet_count(s: UiSession) -> u64 {
+    let count: u64 = 0u64
+    for op in s.frame.ops {
+        match op {
+            .Icon { icon_id, .. } => {
+                if icon_id == ICON_BULLET { count += 1u64 }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+priv fn hit_rect(s: UiSession, op: u8, num: u64) -> Option<(i32, i32, i32, i32)> {
+    let i: u64 = 0
+    while i < s.frame.hits.len() {
+        if s.frame.hits[i].op == op && s.frame.hits[i].num == num {
+            return .Some((s.frame.hits[i].x, s.frame.hits[i].y, s.frame.hits[i].w, s.frame.hits[i].h))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn text_in_rect(s: UiSession, bx: i32, by: i32, bw: i32, bh: i32, label: str) -> Option<(i32, i32, f32, u32)> {
+    for op in s.frame.ops {
+        match op {
+            .Text { x, y, text, size, face, .. } => {
+                if text == label && x >= bx && x < bx + bw && y >= by && y < by + bh {
+                    return .Some((x, y, size, face))
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
 // ---------------------------------------------------------------------------
 // 1. Startup and first frame
 // ---------------------------------------------------------------------------
@@ -1121,7 +1188,7 @@ test "ui polish: chrome and preview emit vector icons/fills/lines and zero Unico
                     if icon_id == ICON_CHECK { saw_check = true }
                 }
                 .Fill { w, h, radius, .. } => {
-                    if w == 18 && h == 18 && radius == 4 { saw_box = true }
+                    if (w == 16 || w == 18) && w == h && radius == 4 { saw_box = true }
                     if w == s.layout.ed_w - 72 && h == 1 { saw_rule = true }
                     if w == 3 { saw_quote_bar = true }
                 }
@@ -1338,5 +1405,333 @@ test "ui polish: vertical arrow preserves measured X across UTF-8 accents and Re
         send_text(mut s, mut state, "Z")
         assert active_text(state) == before
         send_key(mut s, mut state, 99i32, MOD_CTRL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests: navigation, caret blink, indicator removal and centering
+// ---------------------------------------------------------------------------
+
+test "ui regression: dirty tab emits no bullet dot in sidebar or tab bar while autosave flushes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-nodirty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "a.md", "body")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "a.md")
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Raw
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_text(mut s, mut state, " Edit")
+        assert state.tabs[0].is_dirty()
+        assert frame_bullet_count(s) == 0u64
+        let k: u64 = 0
+        while k < 5u64 {
+            tick_once(mut s, mut state)
+            k += 1u64
+        }
+        assert !state.tabs[0].is_dirty()
+        match read_file_if_exists(note_path(root, "a.md")) {
+            .Some(text) => assert text == "body Edit",
+            .None => assert false,
+        }
+        // Still no dirty dot after the autosave flush.
+        assert frame_bullet_count(s) == 0u64
+    }
+}
+
+test "ui regression: Read mode draws zero caret bars even when focused while Raw shows the caret" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-readcaret")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "read.md", "hello world\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "read.md")
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Read
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        assert s.layout.focus == FOCUS_EDITOR
+        assert s.layout.caret_visible
+        render(mut s, state)
+        let accent = argb_rgb(state.theme_colors.accent)
+        assert frame_caret_count(s, accent) == 0u64
+        // Raw mode with focus shows the caret.
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        render(mut s, state)
+        assert frame_caret_count(s, accent) >= 1u64
+    }
+}
+
+test "ui regression: clicks on line ends and empty lines map to the exact clicked row in Raw and Preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-clickrow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "click.md", "line0\nline1\n\nline3")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "click.md")
+        let expected = [5u64, 11u64, 12u64]
+        let mi: u64 = 0
+        while mi < 2u64 {
+            click_op(mut s, mut state, HIT_SET_MODE, mi, "")
+            click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+            render(mut s, state)
+            assert s.cache.rows.len() == 4u64
+            let accent = argb_rgb(state.theme_colors.accent)
+            let ri: u64 = 0
+            while ri < 3u64 {
+                let row = s.cache.rows[ri]
+                let row_y = s.layout.ed_content_y + s.layout.ed_pad_y + row.y - s.layout.scroll_y
+                let click_y = row_y + row.h / 2
+                let slice = s.cache.disp[row.content_start..row.disp_end].clone()
+                let tw = measure_text(0u64, slice, row.font_size, FACE_REGULAR)
+                let click_x = s.layout.ed_x + s.layout.ed_pad_x + row.content_x_offset + tw + 2
+                click_at(mut s, mut state, click_x, click_y)
+                assert state.tabs[0].buffer.cursor_end == expected[ri]
+                match frame_caret_op(s, accent) {
+                    .Some(cp) => {
+                        assert cp.1 >= row_y
+                        assert cp.1 + cp.2 <= row_y + row.h
+                    }
+                    .None => assert false,
+                }
+                ri += 1u64
+            }
+            mi += 1u64
+        }
+    }
+}
+
+test "ui regression: arrow keys navigate lines, end-of-line, empty lines and preserve goal_x in Raw and Preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-arrows")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "nav.md", "abc\ndef\n\nghij\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "nav.md")
+        let mi: u64 = 0
+        while mi < 2u64 {
+            click_op(mut s, mut state, HIT_SET_MODE, mi, "")
+            click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+            let sz: f32 = if mi == 0u64 { 14.0f32 } else { 15.5f32 }
+            let gx = measure_text(0u64, "abc", sz, FACE_REGULAR)
+            state.tabs[0].buffer.set_selection(3u64, 3u64)
+            render(mut s, state)
+            // Down from end of line 0 -> line 1 keeping goal column.
+            send_key(mut s, mut state, KEY_DOWN, 0u32)
+            let want1 = 4u64 + hit_char(0u64, "def", sz, FACE_REGULAR, gx)
+            assert state.tabs[0].buffer.cursor_end == want1
+            assert s.layout.goal_x == gx
+            // Down -> empty line 2.
+            send_key(mut s, mut state, KEY_DOWN, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 8u64
+            assert s.layout.goal_x == gx
+            let accent = argb_rgb(state.theme_colors.accent)
+            let row2 = s.cache.rows[2]
+            let row2_y = s.layout.ed_content_y + s.layout.ed_pad_y + row2.y - s.layout.scroll_y
+            match frame_caret_op(s, accent) {
+                .Some(cp) => {
+                    assert cp.1 >= row2_y
+                    assert cp.1 + cp.2 <= row2_y + row2.h
+                }
+                .None => assert false,
+            }
+            // Down -> line 3; goal_x persists across empty line.
+            send_key(mut s, mut state, KEY_DOWN, 0u32)
+            let want3 = 9u64 + hit_char(0u64, "ghij", sz, FACE_REGULAR, gx)
+            assert state.tabs[0].buffer.cursor_end == want3
+            assert s.layout.goal_x == gx
+            // Up -> empty line, Up -> line 1, Up -> end of line 0.
+            send_key(mut s, mut state, KEY_UP, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 8u64
+            send_key(mut s, mut state, KEY_UP, 0u32)
+            assert state.tabs[0].buffer.cursor_end == want1
+            send_key(mut s, mut state, KEY_UP, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 3u64
+            // Left/Right within and across lines including the empty line.
+            state.tabs[0].buffer.set_selection(3u64, 3u64)
+            send_key(mut s, mut state, KEY_LEFT, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 2u64
+            send_key(mut s, mut state, KEY_RIGHT, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 3u64
+            send_key(mut s, mut state, KEY_RIGHT, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 4u64
+            state.tabs[0].buffer.set_selection(7u64, 7u64)
+            send_key(mut s, mut state, KEY_RIGHT, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 8u64
+            send_key(mut s, mut state, KEY_RIGHT, 0u32)
+            assert state.tabs[0].buffer.cursor_end == 9u64
+            mi += 1u64
+        }
+        // Arrow still navigates when focus was stranded at FOCUS_NONE on an editable tab.
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        state.tabs[0].buffer.set_selection(0u64, 0u64)
+        s.layout.focus = FOCUS_NONE
+        let ev = UiEvent { kind: EV_KEY, mods: 0u32, a: KEY_RIGHT, b: 0 }
+        let handled = handle_event(mut s, mut state, ev)
+        assert handled
+        assert s.layout.focus == FOCUS_EDITOR
+        assert state.tabs[0].buffer.cursor_end == 1u64
+        render(mut s, state)
+    }
+}
+
+test "ui regression: caret blink toggles at CARET_BLINK_MS, hides the caret, resets on input and is inactive in Read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-blink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "blink.md", "hello\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "blink.md")
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        let accent = argb_rgb(state.theme_colors.accent)
+        assert caret_is_active(s, state)
+        let base: u64 = 1000u64
+        s.layout.caret_visible = true
+        s.layout.caret_blink_ms = base
+        render(mut s, state)
+        assert frame_caret_count(s, accent) >= 1u64
+        assert !advance_caret_blink(mut s, state, base + CARET_BLINK_MS - 1u64)
+        assert s.layout.caret_visible
+        assert advance_caret_blink(mut s, state, base + CARET_BLINK_MS)
+        assert !s.layout.caret_visible
+        render(mut s, state)
+        assert frame_caret_count(s, accent) == 0u64
+        assert advance_caret_blink(mut s, state, base + 2u64 * CARET_BLINK_MS)
+        assert s.layout.caret_visible
+        render(mut s, state)
+        assert frame_caret_count(s, accent) >= 1u64
+        // Hide then reset with key, text and click.
+        let hide_at = base + 3u64 * CARET_BLINK_MS
+        assert advance_caret_blink(mut s, state, hide_at)
+        assert !s.layout.caret_visible
+        send_key(mut s, mut state, KEY_RIGHT, 0u32)
+        assert s.layout.caret_visible
+        assert advance_caret_blink(mut s, state, hide_at + CARET_BLINK_MS)
+        assert !s.layout.caret_visible
+        send_text(mut s, mut state, "a")
+        assert s.layout.caret_visible
+        assert advance_caret_blink(mut s, state, hide_at + 2u64 * CARET_BLINK_MS)
+        assert !s.layout.caret_visible
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        assert s.layout.caret_visible
+        // Inactive in Read mode: returns false and forces the caret visible without drawing it.
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Read
+        assert !caret_is_active(s, state)
+        s.layout.caret_visible = false
+        assert !advance_caret_blink(mut s, state, hide_at + 10u64 * CARET_BLINK_MS)
+        assert s.layout.caret_visible
+        render(mut s, state)
+        assert frame_caret_count(s, accent) == 0u64
+    }
+}
+
+test "ui regression: checkbox midpoint matches text midpoint and Settings buttons center their labels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, MlHost } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-center")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "center.md", "# Title\n\n- [x] done\n- [ ] todo\n")
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "center.md")
+        render(mut s, state)
+        let accent = argb_rgb(state.theme_colors.accent)
+        let box_bx = s.layout.ed_x + s.layout.ed_pad_x + 2
+        let done_box_mid: i32 = -1000
+        let done_text_mid: i32 = -1000
+        let todo_box_mid: i32 = -1000
+        let todo_text_mid: i32 = -1000
+        for op in s.frame.ops {
+            match op {
+                .Fill { x, y, w, h, fill, border, radius, .. } => {
+                    if x == box_bx && w == h && (w == 16 || w == 18) && radius == 4 {
+                        if fill == accent {
+                            done_box_mid = y + h / 2
+                        } else if fill == 0u32 && border != 0u32 {
+                            todo_box_mid = y + h / 2
+                        }
+                    }
+                }
+                .Text { y, text, size, .. } => {
+                    if text == "done" { done_text_mid = y + lround_i32(size) / 2 }
+                    if text == "todo" { todo_text_mid = y + lround_i32(size) / 2 }
+                }
+                _ => {}
+            }
+        }
+        assert done_box_mid > -500
+        assert done_text_mid > -500
+        assert todo_box_mid > -500
+        assert todo_text_mid > -500
+        let dd = done_box_mid - done_text_mid
+        if dd < 0 { dd = -dd }
+        let td2 = todo_box_mid - todo_text_mid
+        if td2 < 0 { td2 = -td2 }
+        assert dd <= 1
+        assert td2 <= 1
+
+        // Settings overlay: Apply and Default mode labels are centered in their button rects.
+        send_key(mut s, mut state, 44i32, MOD_CTRL)
+        assert state.overlay is marklight.domain.Overlay.Settings
+        render(mut s, state)
+        match hit_rect(s, HIT_APPLY_BASE_DIR, 0u64) {
+            .Some(r) => {
+                let rx = r.0
+                let ry = r.1
+                let rw = r.2
+                let rh = r.3
+                match text_in_rect(s, rx, ry, rw, rh, "Apply") {
+                    .Some(t) => {
+                        let tw = measure_text(0u64, "Apply", t.2, t.3)
+                        assert t.0 == rx + (rw - tw) / 2
+                        assert t.1 == ry + (rh - 12) / 2
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        let labels = ["Raw", "Preview", "Read"]
+        let mi: u64 = 0
+        while mi < 3u64 {
+            match hit_rect(s, HIT_SET_DEFAULT_MODE, mi) {
+                .Some(r) => {
+                    let rx = r.0
+                    let ry = r.1
+                    let rw = r.2
+                    let rh = r.3
+                    match text_in_rect(s, rx, ry, rw, rh, labels[mi]) {
+                        .Some(t) => {
+                            let tw = measure_text(0u64, labels[mi], t.2, t.3)
+                            assert t.0 == rx + (rw - tw) / 2
+                            assert t.1 == ry + (rh - 12) / 2
+                        }
+                        .None => assert false,
+                    }
+                }
+                .None => assert false,
+            }
+            mi += 1u64
+        }
     }
 }

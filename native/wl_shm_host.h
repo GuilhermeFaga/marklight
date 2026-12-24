@@ -36,5 +36,6 @@ void     ml_host_set_cursor(uint64_t host, uint32_t shape);
 void     ml_host_clipboard_set(uint64_t host, const uint8_t *utf8, uint64_t len);
 int32_t  ml_host_clipboard_get(uint64_t host, uint8_t *out_buf, uint32_t cap);
 int32_t  ml_host_present(uint64_t host);
+uint64_t ml_host_now_ms(void);
 
 #endif /* MARKLIGHT_WL_SHM_HOST_H */
