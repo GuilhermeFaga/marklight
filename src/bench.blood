@@ -1,0 +1,989 @@
+/// Standalone deterministic benchmark binary for the Marklight Blood rewrite.
+///
+/// Usage: marklight_bench <workload> <fixtures_dir> [iters]
+/// Workloads: md_live | md_ops | themes | storage | app_e2e | all
+///
+/// Mirrors the Rust reference `src/bin/marklight_bench.rs` workload-for-workload
+/// and emits the same `BENCH ...` line format. Every result feeds a wrapping
+/// integer checksum so release builds cannot eliminate the work.
+namespace marklight.bench
+
+// ---------------------------------------------------------------------------
+// Errors and wrapping arithmetic
+// ---------------------------------------------------------------------------
+
+priv struct BenchError {
+    message: str,
+}
+
+@overflow(wrap)
+priv fn wadd(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wmul(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn io_message(kind: std.sys.IoKind, path: str) -> str {
+    if path.len > 0 {
+        "${path}: ${kind.message()}"
+    } else {
+        kind.message()
+    }
+}
+
+priv fn read_text_or_fail(path: str) -> str needs { std.sys.Fs } fails { BenchError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+        std.Malformed { .. } => fail BenchError { message: "marklight_bench error: ${path}: invalid UTF-8" },
+    }
+    text
+}
+
+priv fn parse_u64_or_fail(text: str, what: str) -> u64 fails { BenchError } {
+    let value: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail BenchError { message: "marklight_bench error: ${what}" },
+        std.Overflow { .. } => fail BenchError { message: "marklight_bench error: ${what}" },
+    }
+    value
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn hex16(x: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(x, 16u64, std.enc.Case.Lower)
+    b.to_str()
+}
+
+priv fn emit(
+    workload: str,
+    iters: u64,
+    elapsed_ms: f64,
+    ops: u64,
+    checksum: u64,
+    errors: u64,
+) needs { std.sys.Stdio } fails { BenchError } {
+    let secs: f64 = if elapsed_ms > 0.0 {
+        elapsed_ms / 1000.0
+    } else {
+        std.f64.EPSILON
+    }
+    let ops_per_sec: f64 = ops.to_f64() / secs
+    let line: str = "BENCH workload=${workload} iters=${iters} elapsed_ms=${std.text.fmt_f64_fixed(elapsed_ms, 3)} ops_per_sec=${std.text.fmt_f64_fixed(ops_per_sec, 1)} checksum=${hex16(checksum)} errors=${errors}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BenchError { message: "marklight_bench error: ${kind.message()}" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared colour helpers
+// ---------------------------------------------------------------------------
+
+priv fn channel_sum(c: marklight.domain.Rgb) -> u64 {
+    c.r.to_u64() + c.g.to_u64() + c.b.to_u64()
+}
+
+priv fn color_set_sum(c: marklight.domain.ThemeColors) -> u64 {
+    wadd(
+        wadd(channel_sum(c.text_primary), channel_sum(c.accent)),
+        wadd(channel_sum(c.text_muted), channel_sum(c.border)),
+    )
+}
+
+priv fn base_colors() -> marklight.domain.ThemeColors {
+    let builtins = marklight.themes.builtins()
+    let theme = marklight.themes.resolve_theme(builtins, marklight.domain.DEFAULT_THEME_ID)
+    marklight.themes.compute_colors(theme)
+}
+
+// ---------------------------------------------------------------------- md_live
+priv fn run_md_live(fixtures: str, iters: u64) -> (f64, u64, u64, u64) needs { std.sys.Fs } fails { BenchError } {
+    let doc: str = read_text_or_fail(std.path.join(fixtures, "doc_256k.md"))?
+    let colors: marklight.domain.ThemeColors = base_colors()
+    let line_count: u64 = doc.lines().len()
+    let lines: u64 = if line_count == 0 { 1 } else { line_count }
+    let last_line: u64 = lines - 1
+    let mid_line: u64 = last_line / 2
+
+    let start_ns: u64 = std.perf.now_ns()
+    let spans: u64 = 0
+    let strikes: u64 = 0
+    let conceal: u64 = 0
+    let replacements: u64 = 0
+    let line_fills: u64 = 0
+    let links: u64 = 0
+    let images: u64 = 0
+
+    let iter: u64 = 0
+    while iter < iters {
+        let live_end = marklight.markdown.compute_live_decorations(doc, last_line, last_line, colors)
+        let live_mid = marklight.markdown.compute_live_decorations(doc, mid_line, mid_line, colors)
+        let raw = marklight.markdown.compute_raw_spans(doc, colors)
+
+        spans = wadd(spans, wadd(wadd(live_end.spans.len(), live_mid.spans.len()), raw.len()))
+        strikes = wadd(strikes, wadd(live_end.strikes.len(), live_mid.strikes.len()))
+        conceal = wadd(conceal, wadd(live_end.conceal.len(), live_mid.conceal.len()))
+        replacements = wadd(replacements, wadd(live_end.replacements.len(), live_mid.replacements.len()))
+        line_fills = wadd(line_fills, wadd(live_end.line_fills.len(), live_mid.line_fills.len()))
+        links = wadd(links, wadd(live_end.links.len(), live_mid.links.len()))
+        images = wadd(images, wadd(live_end.images.len(), live_mid.images.len()))
+        iter += 1
+    }
+    let elapsed_ms: f64 = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0
+
+    let checksum = wadd(
+        wadd(
+            wadd(wmul(spans, 1), wmul(strikes, 3)),
+            wadd(wmul(conceal, 5), wmul(replacements, 7)),
+        ),
+        wadd(
+            wadd(wmul(line_fills, 11), wmul(links, 13)),
+            wmul(images, 17),
+        ),
+    )
+    let checksum = std.u64.black_box(checksum)
+    (elapsed_ms, wmul(iters, 3), checksum, 0)
+}
+
+// ----------------------------------------------------------------------- md_ops
+priv struct Queries {
+    offsets: Vec<u64>,
+    range_starts: Vec<u64>,
+    range_ends: Vec<u64>,
+    toggles: Vec<u64>,
+}
+
+priv fn load_queries(fixtures: str) -> Queries needs { std.sys.Fs } fails { BenchError } {
+    let text: str = read_text_or_fail(std.path.join(fixtures, "doc_256k_queries.txt"))?
+    let q = Queries {
+        offsets: Vec.new<u64>(),
+        range_starts: Vec.new<u64>(),
+        range_ends: Vec.new<u64>(),
+        toggles: Vec.new<u64>(),
+    }
+    for raw_line in text.lines() {
+        let line: str = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let parts: Vec<str> = line.split_whitespace()
+        if parts.len() == 2 && parts[0] == "offset" {
+            q.offsets.push(parse_u64_or_fail(parts[1], "bad offset")?)
+        } else if parts.len() == 3 && parts[0] == "range" {
+            q.range_starts.push(parse_u64_or_fail(parts[1], "bad range start")?)
+            q.range_ends.push(parse_u64_or_fail(parts[2], "bad range end")?)
+        } else if parts.len() == 2 && parts[0] == "toggle" {
+            q.toggles.push(parse_u64_or_fail(parts[1], "bad toggle")?)
+        } else {
+            fail BenchError { message: "marklight_bench error: bad query line" }
+        }
+    }
+    if q.offsets.len() != 200 || q.range_starts.len() != 100 || q.toggles.len() != 20 {
+        fail BenchError {
+            message: "marklight_bench error: unexpected query counts: offsets=${q.offsets.len()} ranges=${q.range_starts.len()} toggles=${q.toggles.len()}",
+        }
+    }
+    q
+}
+
+priv fn run_md_ops(fixtures: str, iters: u64) -> (f64, u64, u64, u64) needs { std.sys.Fs } fails { BenchError } {
+    let doc: str = read_text_or_fail(std.path.join(fixtures, "doc_256k.md"))?
+    let q = load_queries(fixtures)?
+
+    let start_ns: u64 = std.perf.now_ns()
+    let task_found: u64 = 0
+    let link_found: u64 = 0
+    let enter_found: u64 = 0
+    let insert_bytes: u64 = 0
+    let toggle_true: u64 = 0
+    let image_count: u64 = 0
+    let image_src_bytes: u64 = 0
+
+    let iter: u64 = 0
+    while iter < iters {
+        let work: str = doc.clone()
+        let oi: u64 = 0
+        while oi < q.offsets.len() {
+            let off = q.offsets[oi]
+            if marklight.markdown.task_checkbox_at_byte(work, off) is .Some(marker) {
+                let _ = std.u64.black_box(marker.marker_offset)
+                task_found = wadd(task_found, 1)
+            }
+            if marklight.markdown.link_at_byte(work, off) is .Some(url) {
+                let _ = std.u64.black_box(url.len())
+                link_found = wadd(link_found, 1)
+            }
+            oi += 1
+        }
+        let ri: u64 = 0
+        while ri < q.range_starts.len() {
+            let s = q.range_starts[ri]
+            let e = q.range_ends[ri]
+            if marklight.markdown.task_enter(work, s, e) is .Some(entry) {
+                let _ = std.u64.black_box(entry.caret)
+                enter_found = wadd(enter_found, 1)
+                insert_bytes = wadd(insert_bytes, entry.insert.len())
+            }
+            ri += 1
+        }
+        let imgs: Vec<str> = marklight.markdown.image_sources(work)
+        image_count = wadd(image_count, imgs.len())
+        let ii: u64 = 0
+        while ii < imgs.len() {
+            image_src_bytes = wadd(image_src_bytes, imgs[ii].len())
+            ii += 1
+        }
+        let ti: u64 = 0
+        while ti < q.toggles.len() {
+            let off = q.toggles[ti]
+            if marklight.markdown.toggle_task_checkbox(work, off, true) is .Some(updated) {
+                work = updated
+                toggle_true = wadd(toggle_true, 1)
+            }
+            ti += 1
+        }
+        let _ = std.u64.black_box(work.len())
+        iter += 1
+    }
+    let elapsed_ms: f64 = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0
+
+    let checksum = wadd(
+        wadd(
+            wadd(wmul(task_found, 1), wmul(link_found, 3)),
+            wadd(wmul(enter_found, 5), wmul(insert_bytes, 7)),
+        ),
+        wadd(
+            wadd(wmul(toggle_true, 11), wmul(image_count, 13)),
+            wmul(image_src_bytes, 17),
+        ),
+    )
+    let checksum = std.u64.black_box(checksum)
+    (elapsed_ms, wmul(iters, 521), checksum, 0)
+}
+
+// ----------------------------------------------------------------------- themes
+priv fn themes_scratch(pid: u32) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { BenchError } {
+    let root: str = std.path.join(
+        std.sys.temp_dir(),
+        "marklight-bench-themes-${pid}",
+    )
+    remove_tree_quiet(root.clone())
+    let notes: str = std.path.join(root.clone(), "notes")
+    try {
+        std.sys.Fs.make_dir_all(notes)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+    let config_path: str = std.path.join(root.clone(), "config.toml")
+    let cfg = marklight.domain.AppConfig {
+        base_dir: notes,
+        theme: marklight.domain.DEFAULT_THEME_ID.clone(),
+        follow_omarchy: .Some(true),
+    }
+    try {
+        marklight.storage.save_config(config_path.clone(), cfg)?
+    } catch {
+        e => fail BenchError { message: "marklight_bench error: ${e.message()}" },
+    }
+    (root, config_path)
+}
+
+priv fn run_themes(fixtures: str, iters: u64) -> (f64, u64, u64, u64) needs { std.sys.Env, std.sys.Fs } fails { BenchError } {
+    let themes_dir: str = std.path.join(fixtures, "themes_dir")
+    let omarchy_root: str = std.path.join(fixtures, "omarchy_root")
+    let om_config: str = std.path.join(omarchy_root.clone(), "config")
+    let om_state: str = std.path.join(omarchy_root.clone(), "state")
+    let om_install: str = std.path.join(omarchy_root.clone(), "install")
+    let scratch: (str, str) = themes_scratch(std.os.current_pid())?
+    let scratch_root = scratch.0
+    let config_path = scratch.1
+
+    let start_ns: u64 = std.perf.now_ns()
+    let rgb_total: u64 = 0
+    let theme_total: u64 = 0
+    let error_total: u64 = 0
+    let rounding_total: u64 = 0
+    let border_strong_total: u64 = 0
+    let omarchy_found: u64 = 0
+    let ops: u64 = 0
+
+    let iter: u64 = 0
+    while iter < iters {
+        let discovery = marklight.themes.discover_themes(themes_dir)
+        let count: u64 = discovery.themes.len()
+        theme_total = wadd(theme_total, count)
+        error_total = wadd(error_total, discovery.errors.len())
+        ops = wadd(ops, count + 3)
+
+        let iter_rgb: u64 = 0
+        let ti: u64 = 0
+        while ti < discovery.themes.len() {
+            let colors = marklight.themes.compute_colors(discovery.themes[ti].clone())
+            iter_rgb = wadd(iter_rgb, color_set_sum(colors))
+            ti += 1
+        }
+        rgb_total = wadd(rgb_total, iter_rgb)
+
+        let paths = marklight.domain.OmarchyPaths.new(om_config.clone(), om_state.clone(), om_install.clone())
+        let state = marklight.app.init_with_paths_and_omarchy(config_path.clone(), themes_dir.clone(), paths)
+        if state.omarchy_snapshot is .Some(omarchy) {
+            let colors = marklight.themes.compute_colors_for(omarchy.definition.clone(), .Some(omarchy.clone()))
+            rgb_total = wadd(rgb_total, color_set_sum(colors))
+            border_strong_total = wadd(border_strong_total, channel_sum(colors.border_strong))
+            let rounding: f64 = omarchy.style.rounding
+            let rounding_milli: u64 = (rounding * 1000.0).round().max(0.0).to_u64()
+            rounding_total = wadd(rounding_total, rounding_milli)
+            omarchy_found = wadd(omarchy_found, 1)
+        }
+        let _ = std.u64.black_box(state.tabs.len())
+        iter += 1
+    }
+    let elapsed_ms: f64 = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0
+    remove_tree_quiet(scratch_root)
+
+    let checksum = wadd(
+        wadd(
+            wadd(wmul(rgb_total, 1), wmul(theme_total, 3)),
+            wadd(wmul(error_total, 5), wmul(rounding_total, 7)),
+        ),
+        wadd(wmul(border_strong_total, 11), wmul(omarchy_found, 13)),
+    )
+    let checksum = std.u64.black_box(checksum)
+    (elapsed_ms, ops, checksum, 0)
+}
+
+// ---------------------------------------------------------------------- storage
+priv fn configs_equal(a: marklight.domain.AppConfig, b: marklight.domain.AppConfig) -> bool {
+    if a.base_dir != b.base_dir || a.theme != b.theme || a.sidebar_collapsed != b.sidebar_collapsed {
+        return false
+    }
+    if a.default_mode != b.default_mode {
+        return false
+    }
+    match a.follow_omarchy {
+        .Some(av) => match b.follow_omarchy {
+            .Some(bv) => if av != bv { return false },
+            .None => return false,
+        },
+        .None => if b.follow_omarchy is .Some(_) { return false },
+    }
+    match a.active_tab {
+        .Some(av) => match b.active_tab {
+            .Some(bv) => if av != bv { return false },
+            .None => return false,
+        },
+        .None => if b.active_tab is .Some(_) { return false },
+    }
+    if a.open_tabs.len() != b.open_tabs.len() || a.archived_files.len() != b.archived_files.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.open_tabs.len() {
+        if a.open_tabs[i] != b.open_tabs[i] {
+            return false
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < a.archived_files.len() {
+        if a.archived_files[j] != b.archived_files[j] {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+priv fn run_storage(fixtures: str, iters: u64) -> (f64, u64, u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let workspace: str = std.path.join(fixtures, "notes_workspace")
+    let config_path: str = std.path.join(workspace.clone(), "config.toml")
+    let config = try {
+        marklight.storage.load_config(config_path.clone())?
+    } catch {
+        e => fail BenchError { message: "marklight_bench error: ${e.message()}" },
+    }
+    let scratch_root: str = std.path.join(
+        std.sys.temp_dir(),
+        "marklight-bench-storage-${std.os.current_pid()}",
+    )
+    remove_tree_quiet(scratch_root.clone())
+
+    let start_ns: u64 = std.perf.now_ns()
+    let notes_total: u64 = 0
+    let archived_total: u64 = 0
+    let bytes_loaded_total: u64 = 0
+    let saved_total: u64 = 0
+    let config_ok_total: u64 = 0
+    let validate_ok_total: u64 = 0
+    let untitled_bytes_total: u64 = 0
+    let errors: u64 = 0
+
+    let iter: u64 = 0
+    while iter < iters {
+        let scratch: str = std.path.join(scratch_root.clone(), "iter-${iter}")
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(scratch.clone())?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("storage scratch error: ${kind.message()}")
+                false
+            },
+        }
+        if !made {
+            errors += 1
+            iter += 1
+            continue
+        }
+
+        let notes = try {
+            marklight.storage.scan_notes(workspace.clone(), config.archived_files.clone())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("scan_notes error: ${e.message()}")
+                Vec.new<marklight.domain.NoteEntry>()
+            },
+        }
+        notes_total = wadd(notes_total, notes.len())
+        let arch_count: u64 = 0
+        let ni: u64 = 0
+        while ni < notes.len() {
+            if notes[ni].archived {
+                arch_count += 1
+            }
+            ni += 1
+        }
+        archived_total = wadd(archived_total, arch_count)
+
+        let loaded_ids: Vec<str> = Vec.new<str>()
+        let loaded_contents: Vec<str> = Vec.new<str>()
+        let li: u64 = 0
+        let limit_notes: u64 = if notes.len() < 50 { notes.len() } else { 50 }
+        while li < limit_notes {
+            let note_id: str = notes[li].id.clone()
+            let loaded: Option<marklight.storage.LoadedNote> = try {
+                let got = marklight.storage.load_note(workspace.clone(), note_id.clone())?
+                Option.Some(got)
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("load_note error: ${e.message()}")
+                    Option.None
+                },
+            }
+            if loaded is .Some(got) {
+                let _ = std.u64.black_box(got.stamp.len)
+                bytes_loaded_total = wadd(bytes_loaded_total, got.content.len())
+                loaded_ids.push(note_id.clone())
+                loaded_contents.push(got.content)
+            } else {
+                errors += 1
+            }
+            li += 1
+        }
+
+        let si: u64 = 0
+        let limit_loaded: u64 = if loaded_ids.len() < 20 { loaded_ids.len() } else { 20 }
+        while si < limit_loaded {
+            let id: str = loaded_ids[si].clone()
+            let content: str = loaded_contents[si].clone()
+            let first: Option<marklight.domain.DiskStamp> = try {
+                Option.Some(marklight.storage.save_note(scratch.clone(), id.clone(), content.clone(), .None)?)
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("save_note error: ${e.message()}")
+                    Option.None
+                },
+            }
+            if first is .Some(stamp) {
+                saved_total = wadd(saved_total, 1)
+                let second_content = "${content}\n<!-- bench ${iter}-${si} -->\n"
+                let second: bool = try {
+                    let _ = marklight.storage.save_note(scratch.clone(), id.clone(), second_content, .Some(stamp))?
+                    true
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("save_note second error: ${e.message()}")
+                        false
+                    },
+                }
+                if second {
+                    saved_total = wadd(saved_total, 1)
+                } else {
+                    errors += 1
+                }
+            } else {
+                errors += 1
+            }
+            si += 1
+        }
+
+        let roundtrip_path: str = std.path.join(scratch.clone(), "config.toml")
+        let roundtrip_ok: bool = try {
+            let cfg = marklight.storage.load_config(config_path.clone())?
+            marklight.storage.save_config(roundtrip_path.clone(), cfg.clone())?
+            let back = marklight.storage.load_config(roundtrip_path.clone())?
+            configs_equal(cfg, back)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("config roundtrip error: ${e.message()}")
+                false
+            },
+        }
+        if roundtrip_ok {
+            config_ok_total = wadd(config_ok_total, 1)
+        } else {
+            errors += 1
+        }
+
+        let k: u64 = 0
+        while k < 200 {
+            let name = "bench-${k}"
+            let valid: bool = try {
+                let id = marklight.storage.validate_note_name(name)?
+                let _ = std.u64.black_box(id.len())
+                true
+            } catch {
+                _ => false,
+            }
+            if valid {
+                validate_ok_total = wadd(validate_ok_total, 1)
+            }
+            let reserved: Vec<str> = if k % 2 == 0 {
+                Vec.new<str>()
+            } else {
+                let r = Vec.new<str>()
+                r.push("Untitled.md".clone())
+                r
+            }
+            let id: str = marklight.storage.next_untitled_id(scratch.clone(), reserved)
+            untitled_bytes_total = wadd(untitled_bytes_total, id.len())
+            k += 1
+        }
+        iter += 1
+    }
+
+    let elapsed_ms: f64 = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0
+    remove_tree_quiet(scratch_root)
+
+    let checksum = wadd(
+        wadd(
+            wadd(wmul(notes_total, 1), wmul(archived_total, 3)),
+            wadd(wmul(bytes_loaded_total, 7), wmul(saved_total, 11)),
+        ),
+        wadd(
+            wadd(wmul(config_ok_total, 13), wmul(validate_ok_total, 17)),
+            wmul(untitled_bytes_total, 19),
+        ),
+    )
+    let checksum = std.u64.black_box(checksum)
+    (elapsed_ms, wmul(iters, 494), checksum, errors)
+}
+
+// --------------------------------------------------------------------- app_e2e
+priv fn copy_file_preserving_mtime(src: str, dst: str) needs { std.sys.Fs } fails { BenchError } {
+    match (try std.path.parent(dst)) {
+        .Ok(parent) => try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+        },
+        .Err(_) => {},
+    }
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(src.clone())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+    try {
+        let _ = std.sys.Fs.copy_file(src.clone(), dst.clone())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+    try {
+        std.sys.Fs.set_times(dst.clone(), std.sys.FileTime.Omit, std.sys.FileTime.At { value: meta.modified })?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+}
+
+priv fn copy_dir_recursive(src: str, dst: str) needs { std.sys.Fs } fails { BenchError } {
+    try {
+        std.sys.Fs.make_dir_all(dst.clone())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(src.clone())?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    let i: u64 = 0
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let path: str = std.path.join(src.clone(), name.clone())
+        let target: str = std.path.join(dst.clone(), name.clone())
+        if entries[i].kind is .Dir {
+            copy_dir_recursive(path, target)?
+        } else if entries[i].kind is .File {
+            copy_file_preserving_mtime(path, target)?
+        }
+        i += 1
+    }
+}
+
+priv fn active_index(state: marklight.domain.AppState) -> Option<u64> {
+    let id = state.active_tab ?? return .None
+    state.tab_index(id)
+}
+
+priv fn first_task_marker(state: marklight.domain.AppState) -> u64 {
+    let idx = active_index(state)
+    if idx is .Some(i) {
+        let text: str = state.tabs[i].buffer.text.clone()
+        let pos: Option<u64> = try {
+            Option.Some(text.find("- [")?)
+        } catch {
+            _ => Option.None,
+        }
+        if pos is .Some(p) {
+            return p + 2
+        }
+    }
+    0
+}
+
+priv fn append_active(mut state: marklight.domain.AppState, text: str) -> bool {
+    let idx = active_index(state)
+    if idx is .None {
+        return false
+    }
+    let .Some(i) = idx else { return false }
+    if state.tabs[i].archived {
+        return false
+    }
+    let updated: str = state.tabs[i].buffer.text.clone()
+    updated.push(text)
+    state.tabs[i].buffer.text = updated.clone()
+    state.tabs[i].buffer.cursor_start = marklight.domain.TextBuffer.clamp_pos(updated.clone(), state.tabs[i].buffer.cursor_start)
+    state.tabs[i].buffer.cursor_end = marklight.domain.TextBuffer.clamp_pos(updated, state.tabs[i].buffer.cursor_end)
+    true
+}
+
+priv fn run_app_e2e(fixtures: str, iters: u64) -> (f64, u64, u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let src_notes: str = std.path.join(fixtures, "notes_workspace")
+    let src_themes: str = std.path.join(fixtures, "themes_dir")
+    let src_omarchy: str = std.path.join(fixtures, "omarchy_root")
+    let pid: u32 = std.os.current_pid()
+    let e2e_ids = ["omarchy", "dropin-01", "dropin-16", "catppuccin-mocha", "nord"]
+
+    let start_ns: u64 = std.perf.now_ns()
+    let notes_total: u64 = 0
+    let tabs_total: u64 = 0
+    let archived_total: u64 = 0
+    let theme_checksum_total: u64 = 0
+    let errors: u64 = 0
+
+    let iter: u64 = 0
+    while iter < iters {
+        let root: str = std.path.join(
+            std.sys.temp_dir(),
+            "marklight-bench-app-${pid}-${iter}",
+        )
+        remove_tree_quiet(root.clone())
+        let temp_notes: str = std.path.join(root.clone(), "notes")
+        let temp_themes: str = std.path.join(root.clone(), "themes")
+        let temp_omarchy: str = std.path.join(root.clone(), "omarchy")
+        try {
+            std.sys.Fs.make_dir_all(temp_notes.clone())?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail BenchError { message: "marklight_bench error: ${io_message(kind, p)}" },
+        }
+
+        let n: u64 = 1
+        while n <= 50 {
+            let id: str = if n < 10 {
+                "note-00${n}.md"
+            } else if n < 100 {
+                "note-0${n}.md"
+            } else {
+                "note-${n}.md"
+            }
+            copy_file_preserving_mtime(std.path.join(src_notes.clone(), id.clone()), std.path.join(temp_notes.clone(), id))?
+            n += 1
+        }
+        copy_dir_recursive(src_themes.clone(), temp_themes.clone())?
+        copy_dir_recursive(src_omarchy.clone(), temp_omarchy.clone())?
+
+        let open_tabs: Vec<str> = Vec.new<str>()
+        let oi: u64 = 1
+        while oi <= 5 {
+            let id: str = if oi < 10 {
+                "note-00${oi}.md"
+            } else {
+                "note-0${oi}.md"
+            }
+            open_tabs.push(id)
+            oi += 1
+        }
+        let archived: Vec<str> = Vec.new<str>()
+        let ai: u64 = 46
+        while ai <= 50 {
+            let id: str = if ai < 100 {
+                "note-0${ai}.md"
+            } else {
+                "note-${ai}.md"
+            }
+            archived.push(marklight.storage.normalize_note_path(temp_notes.clone(), id))
+            ai += 1
+        }
+        archived.sort()
+        let cfg = marklight.domain.AppConfig {
+            base_dir: temp_notes.clone(),
+            theme: marklight.domain.DEFAULT_THEME_ID.clone(),
+            follow_omarchy: .Some(true),
+            sidebar_collapsed: false,
+            default_mode: marklight.domain.ViewMode.Preview,
+            open_tabs: open_tabs,
+            active_tab: .Some("note-001.md".clone()),
+            archived_files: archived,
+        }
+        let config_path: str = std.path.join(root.clone(), "config.toml")
+        try {
+            marklight.storage.save_config(config_path.clone(), cfg)?
+        } catch {
+            e => fail BenchError { message: "marklight_bench error: ${e.message()}" },
+        }
+        let paths = marklight.domain.OmarchyPaths.new(
+            std.path.join(temp_omarchy.clone(), "config"),
+            std.path.join(temp_omarchy.clone(), "state"),
+            std.path.join(temp_omarchy.clone(), "install"),
+        )
+        let state = marklight.app.init_with_paths_and_omarchy(config_path, temp_themes.clone(), paths)
+
+        let tick: u64 = 0
+        let step: u64 = 0
+        while step < 500 {
+            let slot: u64 = step % 25
+            if slot == 0 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.NewNote)
+            } else if slot == 1 {
+                if append_active(mut state, "- [ ] bench item ${step}\n") {
+                    marklight.app.dispatch(mut state, marklight.domain.Command.MarkActiveEdited)
+                }
+            } else if slot == 2 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Raw))
+            } else if slot == 3 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Preview))
+            } else if slot == 4 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Read))
+            } else if slot == 5 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.CycleMode)
+            } else if slot == 6 {
+                let marker: u64 = first_task_marker(state)
+                marklight.app.dispatch(mut state, marklight.domain.Command.ToggleTaskCheckbox {
+                    marker_offset: marker,
+                    checked: step % 2 == 0,
+                })
+            } else if slot == 7 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SelectTab("note-001.md".clone()))
+            } else if slot == 8 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SelectTab("note-002.md".clone()))
+            } else if slot == 9 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.ToggleSidebar)
+            } else if slot == 10 {
+                let idx: u64 = (step / 25) % 5
+                marklight.app.dispatch(mut state, marklight.domain.Command.SelectTheme(e2e_ids[idx].clone()))
+            } else if slot == 11 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SaveActiveNow)
+            } else if slot == 12 {
+                if step % 50 < 25 {
+                    marklight.app.dispatch(mut state, marklight.domain.Command.ArchiveNote("note-044.md".clone()))
+                } else {
+                    marklight.app.dispatch(mut state, marklight.domain.Command.RestoreNote("note-044.md".clone()))
+                }
+            } else if slot == 13 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.RestoreNote("note-045.md".clone()))
+            } else if slot == 14 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.StartRename("note-043.md".clone()))
+                if state.overlay is .Rename {
+                    state.rename_input.text = "bench-renamed-043.md".clone()
+                    state.rename_input.cursor_start = marklight.domain.TextBuffer.clamp_pos(state.rename_input.text.clone(), state.rename_input.cursor_start)
+                    state.rename_input.cursor_end = marklight.domain.TextBuffer.clamp_pos(state.rename_input.text.clone(), state.rename_input.cursor_end)
+                }
+                marklight.app.dispatch(mut state, marklight.domain.Command.CommitRename)
+            } else if slot == 15 {
+                let marker: u64 = first_task_marker(state)
+                marklight.app.dispatch(mut state, marklight.domain.Command.ToggleTaskCheckbox {
+                    marker_offset: marker,
+                    checked: true,
+                })
+            } else if slot == 16 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SelectTabIndex(1))
+            } else if slot == 17 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.NextTab)
+            } else if slot == 18 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.PrevTab)
+            } else if slot == 19 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SetMode(marklight.domain.ViewMode.Preview))
+            } else if slot == 20 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SelectTab("note-003.md".clone()))
+            } else if slot == 21 {
+                if append_active(mut state, "- [x] done item ${step}\n") {
+                    marklight.app.dispatch(mut state, marklight.domain.Command.MarkActiveEdited)
+                }
+            } else if slot == 22 {
+                marklight.app.dispatch(mut state, marklight.domain.Command.SaveActiveNow)
+            } else {
+                if slot == 23 {
+                    marklight.app.dispatch(mut state, marklight.domain.Command.NewNote)
+                } else {
+                    if append_active(mut state, "continuation ${step}\n") {
+                        marklight.app.dispatch(mut state, marklight.domain.Command.MarkActiveEdited)
+                    }
+                }
+            }
+
+            tick += 1
+            let clock: f64 = tick.to_f64() / 10.0
+            let _ = marklight.app.poll(mut state, clock)
+            let _ = std.u64.black_box(state.tabs.len())
+            step += 1
+        }
+        let flushed: bool = marklight.app.flush_all_dirty(mut state)
+        if !flushed {
+            std.sys.Stdio.eprintln("flush_all_dirty error")
+            errors += 1
+        }
+
+        notes_total = wadd(notes_total, state.notes.len())
+        tabs_total = wadd(tabs_total, state.tabs.len())
+        archived_total = wadd(archived_total, state.config.archived_files.len())
+        let theme_id: str = state.theme.id.clone()
+        let theme_bytes: u64 = 0
+        let bi: u64 = 0
+        while bi < theme_id.len() {
+            theme_bytes = wadd(theme_bytes, theme_id.byte(bi).to_u64())
+            bi += 1
+        }
+        theme_checksum_total = wadd(theme_checksum_total, wadd(theme_bytes, theme_id.len()))
+        let _ = std.u64.black_box(channel_sum(state.theme_colors.text_primary))
+        let _ = std.u64.black_box(state.theme.name.len())
+
+        remove_tree_quiet(root)
+        iter += 1
+    }
+    let elapsed_ms: f64 = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0
+
+    let checksum = wadd(
+        wadd(wmul(notes_total, 1), wmul(tabs_total, 3)),
+        wadd(wmul(archived_total, 7), wmul(theme_checksum_total, 11)),
+    )
+    let checksum = std.u64.black_box(checksum)
+    (elapsed_ms, wmul(iters, 500), checksum, errors)
+}
+
+// ------------------------------------------------------------------------- CLI
+priv fn run_one(
+    workload: str,
+    fixtures: str,
+    default_iters: u64,
+    explicit: Option<u64>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let iters: u64 = match explicit {
+        .Some(n) => n,
+        .None => default_iters,
+    }
+    if iters == 0 {
+        fail BenchError { message: "marklight_bench error: iters must be >= 1" }
+    }
+    let result: (f64, u64, u64, u64) = if workload == "md_live" {
+        run_md_live(fixtures.clone(), iters)?
+    } else if workload == "md_ops" {
+        run_md_ops(fixtures.clone(), iters)?
+    } else if workload == "themes" {
+        run_themes(fixtures.clone(), iters)?
+    } else if workload == "storage" {
+        run_storage(fixtures.clone(), iters)?
+    } else {
+        run_app_e2e(fixtures.clone(), iters)?
+    }
+    emit(workload, iters, result.0, result.1, result.2, result.3)?
+}
+
+priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 2 {
+        fail BenchError { message: "marklight_bench error: usage: marklight_bench <workload> <fixtures_dir> [iters]" }
+    }
+    let workload: str = args[0].clone()
+    let fixtures: str = args[1].clone()
+    let is_dir: bool = try {
+        let st = std.sys.Fs.stat(fixtures.clone())?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_dir {
+        fail BenchError { message: "marklight_bench error: fixtures_dir is not a directory" }
+    }
+
+    if workload == "all" {
+        let explicit: Option<u64> = if args.len() >= 3 {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(args[2].clone())?)
+            } catch {
+                _ => Option.None,
+            }
+            parsed
+        } else {
+            .None
+        }
+        let names = ["md_live", "md_ops", "themes", "storage", "app_e2e"]
+        let defaults = [50u64, 50u64, 50u64, 5u64, 5u64]
+        let i: u64 = 0
+        while i < 5 {
+            run_one(names[i].clone(), fixtures.clone(), defaults[i], explicit)?
+            i += 1
+        }
+    } else if workload == "md_live" || workload == "md_ops" || workload == "themes" || workload == "storage" || workload == "app_e2e" {
+        let default_iters: u64 = if workload == "storage" || workload == "app_e2e" { 5 } else { 50 }
+        let explicit: Option<u64> = if args.len() >= 3 {
+            Option.Some(parse_u64_or_fail(args[2].clone(), "bad iters")?)
+        } else {
+            .None
+        }
+        run_one(workload.clone(), fixtures.clone(), default_iters, explicit)?
+    } else {
+        fail BenchError { message: "marklight_bench error: unknown workload" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let outcome: Result<(), BenchError> = try {
+        run_cli()?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            2
+        },
+    }
+}
