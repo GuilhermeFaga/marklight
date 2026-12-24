@@ -6,7 +6,14 @@ Package {
     deps: [
         Dep { name: "md", source: .Blood }
         Dep { name: "toml", source: .Blood }
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["ml_host_*"]
+        linux: Link {
+            c_sources: ["native/wl_shm_host.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23"]
+            libs: ["m", "dl"]
+        }
+    } }
 }

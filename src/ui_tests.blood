@@ -1,5 +1,5 @@
-/// Headless end-to-end tests for the native `pkg/ui` Marklight desktop UI.
-/// Uses `ui.Scene` + `ui.FakeShell` + `ui.OutlineText` (no window or GPU).
+/// Headless end-to-end tests for the virtualized `wl_shm` Marklight UI engine.
+/// Uses `UiSession` + `render_frame` + `handle_event` with zero display/GPU.
 namespace marklight.ui
 
 // ---------------------------------------------------------------------------
@@ -44,69 +44,12 @@ priv fn load_ui_state(root: str) -> marklight.domain.AppState needs { std.sys.En
     )
 }
 
-priv fn open_scene() -> ui.Scene<Msg> {
-    ui.Scene.open<Msg>(512u64, 1180.0, 760.0)
+priv fn open_session() -> UiSession {
+    UiSession.new(1180, 760)
 }
 
-priv fn step_frame(state: marklight.domain.AppState, mut w: ui.Scene<Msg>) {
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(state, mut sh, ui.OutlineText {}, render_app)
-}
-
-priv fn app_id(path: str) -> ui.Id {
-    // Helper is only used for simple single-child paths; tests build full paths inline.
-    ui.key(path)
-}
-
-priv fn sidebar_pane_id() -> ui.Id {
-    ui.key("app-shell").child("shell").child("sidebar-pane")
-}
-
-priv fn container_id(name: str) -> ui.Id {
-    ui.key("app-shell").child(name)
-}
-
-priv fn activate(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, id: ui.Id) needs { std.sys.Env, std.sys.Fs } {
-    w.input_with(mut state, ui.Input.Activate { id: id }, render_app, on_msg_cmds)
-    step_frame(state, mut w)
-}
-
-priv fn focus_id(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, id: ui.Id) needs { std.sys.Env, std.sys.Fs } {
-    w.input_with(mut state, ui.Input.Focus { id: id }, render_app, on_msg_cmds)
-    step_frame(state, mut w)
-}
-
-priv fn send_key(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Env, std.sys.Fs } {
-    w.input_with(mut state, ui.Input.Key { key: key, mods: mods }, render_app, on_msg_cmds)
-    step_frame(state, mut w)
-}
-
-priv fn send_msg(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, move msg: Msg) needs { std.sys.Env, std.sys.Fs } {
-    ui.dispatch_with(mut w, mut state, move msg, render_app, on_msg_cmds)
-    step_frame(state, mut w)
-}
-
-priv fn click_raw_editor(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>) needs { std.sys.Env, std.sys.Fs } {
-    let id = raw_editor_id()
-    match w.rect_of(id) {
-        .Some(r) => {
-            let x = r.x + r.w * 0.5
-            let y = r.y + r.h * 0.5
-            w.input_with(mut state, ui.Input.Down { x: x, y: y }, render_app, on_msg_cmds)
-            w.input_with(mut state, ui.Input.Up { x: x, y: y }, render_app, on_msg_cmds)
-        }
-        .None => {}
-    }
-    step_frame(state, mut w)
-}
-
-priv fn type_text(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, text: str) needs { std.sys.Env, std.sys.Fs } {
-    w.input_with(mut state, ui.Input.Commit { text: text.clone(), composed: false }, render_app, on_msg_cmds)
-    step_frame(state, mut w)
-}
-
-priv fn raw_type_char(mut state: marklight.domain.AppState, mut w: ui.Scene<Msg>, ch: u32) needs { std.sys.Env, std.sys.Fs } {
-    send_key(mut state, mut w, ui.KeyIn.Char { ch: ch }, ui.Mods {})
+priv fn render(mut s: UiSession, state: marklight.domain.AppState) {
+    render_frame(mut s, state, 1180, 760)
 }
 
 priv fn active_text(state: marklight.domain.AppState) -> str {
@@ -119,7 +62,7 @@ priv fn active_text(state: marklight.domain.AppState) -> str {
 priv fn active_id(state: marklight.domain.AppState) -> str {
     match state.active_tab {
         .Some(id) => id.clone(),
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -133,6 +76,157 @@ priv fn read_file_if_exists(path: str) -> Option<str> needs { std.sys.Fs } {
     } catch {
         _ => .None
     }
+}
+
+priv fn seed_note(root: str, id: str, content: str) needs { std.sys.Fs } {
+    let dir = std.path.join(root, "notes")
+    let _ = try {
+        marklight.storage.ensure_base_dir(dir.clone())?
+        marklight.storage.create_note_exclusive(dir.clone(), id, content)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn seed_modern_omarchy(root: str) needs { std.sys.Fs } {
+    let paths = omarchy_paths_for_root(root)
+    let theme_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
+    let _ = try {
+        std.sys.Fs.make_dir_all(theme_dir.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    let colors = "accent = \"#aabbcc\"\nbackground = \"#101418\"\nforeground = \"#eef2f5\"\nhyprland_active_border = \"#ff66aa #00ccff 45deg\"\nactive_tab_background = \"#1a2028\"\n"
+    let _ = try { std.sys.write_text(std.path.join(theme_dir.clone(), "colors.toml"), colors)?; true } catch { _ => false }
+    let _ = try { std.sys.write_text(std.path.join(paths.state_home, "omarchy/current/theme.name"), "tea-house\n")?; true } catch { _ => false }
+    let shell = "[controls]\nnormal-border = \"0xffffffff rgb(10,20,300,0.5) 45deg\"\nnormal-border-alpha = 0.4\nnormal-border-width = 2\nhover-cursor-fill-alpha = 0.1\nselected-fill-alpha = 0.2\n[popups]\nborder-width = 3\n[hyprland]\nactive-border = \"#112233\"\n"
+    let _ = try { std.sys.write_text(std.path.join(theme_dir, "shell.toml"), shell)?; true } catch { _ => false }
+    let hypr_dir = std.path.join(paths.config_home, "hypr")
+    let _ = try { std.sys.Fs.make_dir_all(hypr_dir.clone())?; true } catch { _ => false }
+    let lua = "local label = \"border_size = 77\"\nhl.config({ decoration = { rounding = 6 }, general = { border_size = 3 } })\n"
+    let _ = try { std.sys.write_text(std.path.join(hypr_dir, "looknfeel.lua"), lua)?; true } catch { _ => false }
+}
+
+priv fn hit_center(s: UiSession, op: u8, num: u64, arg: str) -> Option<(i32, i32)> {
+    let i: u64 = 0
+    while i < s.frame.hits.len() {
+        if s.frame.hits[i].op == op && s.frame.hits[i].num == num && s.frame.hits[i].arg == arg {
+            let hx = s.frame.hits[i].x
+            let hy = s.frame.hits[i].y
+            let hw = s.frame.hits[i].w
+            let hh = s.frame.hits[i].h
+            return .Some((hx + hw / 2, hy + hh / 2))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn hit_center_any(s: UiSession, op: u8) -> Option<(i32, i32)> {
+    let i: u64 = 0
+    while i < s.frame.hits.len() {
+        if s.frame.hits[i].op == op {
+            let hx = s.frame.hits[i].x
+            let hy = s.frame.hits[i].y
+            let hw = s.frame.hits[i].w
+            let hh = s.frame.hits[i].h
+            return .Some((hx + hw / 2, hy + hh / 2))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn hit_exists(s: UiSession, op: u8, num: u64, arg: str) -> bool {
+    match hit_center(s, op, num, arg) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn hit_exists_op(s: UiSession, op: u8) -> bool {
+    match hit_center_any(s, op) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn click_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32) needs { std.sys.Env, std.sys.Fs } {
+    let ev = UiEvent { kind: EV_MOUSE_DOWN, mods: 256u32, a: x, b: y }
+    let _ = handle_event(mut s, mut state, ev)
+    render(mut s, state)
+}
+
+priv fn click_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8, num: u64, arg: str) needs { std.sys.Env, std.sys.Fs } {
+    match hit_center(s, op, num, arg) {
+        .Some(pt) => {
+            click_at(mut s, mut state, pt.0, pt.1)
+        }
+        .None => {
+            assert false
+        }
+    }
+}
+
+priv fn click_first_op(mut s: UiSession, mut state: marklight.domain.AppState, op: u8) needs { std.sys.Env, std.sys.Fs } {
+    match hit_center_any(s, op) {
+        .Some(pt) => {
+            click_at(mut s, mut state, pt.0, pt.1)
+        }
+        .None => {
+            assert false
+        }
+    }
+}
+
+priv fn send_key(mut s: UiSession, mut state: marklight.domain.AppState, code: i32, mods: u32) needs { std.sys.Env, std.sys.Fs } {
+    let ev = UiEvent { kind: EV_KEY, mods: mods, a: code, b: 0 }
+    let _ = handle_event(mut s, mut state, ev)
+    render(mut s, state)
+}
+
+priv fn send_text(mut s: UiSession, mut state: marklight.domain.AppState, text: str) needs { std.sys.Env, std.sys.Fs } {
+    for c in text.chars() {
+        let ev = UiEvent { kind: EV_TEXT, mods: 0u32, a: c.to_i32(), b: 0 }
+        let _ = handle_event(mut s, mut state, ev)
+    }
+    render(mut s, state)
+}
+
+priv fn scroll_at(mut s: UiSession, mut state: marklight.domain.AppState, x: i32, y: i32, dy: i32) needs { std.sys.Env, std.sys.Fs } {
+    let mv = UiEvent { kind: EV_MOUSE_MOVE, mods: 0u32, a: x, b: y }
+    let _ = handle_event(mut s, mut state, mv)
+    let sc = UiEvent { kind: EV_SCROLL, mods: 0u32, a: 0i32, b: dy }
+    let _ = handle_event(mut s, mut state, sc)
+    render(mut s, state)
+}
+
+priv fn tick_once(mut s: UiSession, mut state: marklight.domain.AppState) needs { std.sys.Env, std.sys.Fs } {
+    let changed = tick(mut state)
+    if changed {
+        render(mut s, state)
+    }
+}
+
+priv fn frame_has_text(s: UiSession, needle: str) -> bool {
+    for op in s.frame.ops {
+        match op {
+            .Text { x, y, text, size, face, color } => {
+                let _ = x
+                let _ = y
+                let _ = size
+                let _ = face
+                let _ = color
+                if text.contains(needle) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -150,13 +244,15 @@ test "ui e2e: startup renders sidebar, tab bar and empty editor on a temp worksp
         let _ = marklight.storage.create_note_exclusive(notes_dir.clone(), "welcome.md", "# Hello\n\nBody text\n")?
 
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        assert w.rect_of(ui.key("app-shell")).is_some()
-        assert w.rect_of(sidebar_pane_id()).is_some()
-        assert w.rect_of(ui.key("app-shell").child("shell").child("main-pane").child("tab-bar")).is_some()
-        assert w.rect_of(ui.key("app-shell").child("shell").child("sidebar-pane").child("note-list").child("note-welcome.md")).is_some()
-        assert w.rect_of(ui.key("app-shell").child("shell").child("main-pane").child("editor-area").child("editor-empty-wrap").child("editor-empty")).is_some()
+        let s = open_session()
+        render(mut s, state)
+        assert s.layout.side_w == SIDEBAR_W
+        assert hit_exists(s, HIT_NEW_NOTE, 0u64, "")
+        assert hit_exists(s, HIT_TOGGLE_SETTINGS, 0u64, "")
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "welcome.md")
+        assert hit_exists(s, HIT_TOGGLE_SIDEBAR, 0u64, "")
+        assert frame_has_text(s, "Marklight")
+        assert frame_has_text(s, "No note open")
         assert state.tabs.is_empty()
     }
 }
@@ -173,103 +269,35 @@ test "ui e2e: new note, raw typing and 500ms autosave flush reach disk" {
         let _ = write_workspace_config(root, false)?
         let _ = marklight.storage.ensure_base_dir(std.path.join(root, "notes"))?
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
+        let s = open_session()
+        render(mut s, state)
 
-        activate(mut state, mut w, ui.key("app-shell").child("shell").child("main-pane").child("tab-bar").child("tab-new"))
+        click_op(mut s, mut state, HIT_NEW_NOTE, 0u64, "")
         assert active_id(state) == "Untitled.md"
-        // switch to Raw with Ctrl+E cycle: default Preview -> Read -> Raw (two cycles)
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true })
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true })
+        // Preview -> Read -> Raw (two Ctrl+E cycles).
+        send_key(mut s, mut state, 101i32, MOD_CTRL)
+        send_key(mut s, mut state, 101i32, MOD_CTRL)
         assert active_tab_index(state) is .Some(0)
         assert state.tabs[0].mode is marklight.domain.ViewMode.Raw
 
-        click_raw_editor(mut state, mut w)
-        type_text(mut state, mut w, "Hello")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_text(mut s, mut state, "Hello")
         assert active_text(state) == "Hello"
-        // Shortcut-driven typing as well.
-        send_key(mut state, mut w, ui.KeyIn.Space, ui.Mods {})
-        raw_type_char(mut state, mut w, 'w')
-        raw_type_char(mut state, mut w, 'o')
-        raw_type_char(mut state, mut w, 'r')
-        raw_type_char(mut state, mut w, 'l')
-        raw_type_char(mut state, mut w, 'd')
+        send_text(mut s, mut state, " world")
         assert active_text(state) == "Hello world"
         assert read_file_if_exists(note_path(root, "Untitled.md")).is_none()
-        // 500ms debounce: not saved before five 100ms ticks.
-        for _ in 0..4u64 {
-            send_msg(mut state, mut w, Msg.Tick)
+        let i: u64 = 0
+        while i < 4u64 {
+            tick_once(mut s, mut state)
+            i += 1u64
         }
         assert read_file_if_exists(note_path(root, "Untitled.md")).is_none()
-        send_msg(mut state, mut w, Msg.Tick)
+        tick_once(mut s, mut state)
         match read_file_if_exists(note_path(root, "Untitled.md")) {
             .Some(text) => assert text == "Hello world",
             .None => assert false,
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Shared id helpers
-// ---------------------------------------------------------------------------
-
-priv fn shell_id() -> ui.Id {
-    ui.key("app-shell").child("shell")
-}
-
-priv fn sidebar_id() -> ui.Id {
-    shell_id().child("sidebar-pane")
-}
-
-priv fn main_pane_id() -> ui.Id {
-    shell_id().child("main-pane")
-}
-
-priv fn tab_bar_id() -> ui.Id {
-    main_pane_id().child("tab-bar")
-}
-
-priv fn editor_area_id() -> ui.Id {
-    main_pane_id().child("editor-area")
-}
-
-priv fn mode_canvas_id() -> ui.Id {
-    editor_area_id().child("mode-canvas")
-}
-
-priv fn modal_dialog_id(name: str) -> ui.Id {
-    ui.key("app-shell").child("modal-layer").child("modal-center").child(name)
-}
-
-priv fn seed_note(root: str, id: str, content: str) needs { std.sys.Fs } {
-    let dir = std.path.join(root, "notes")
-    let _ = try {
-        marklight.storage.ensure_base_dir(dir.clone())?
-        marklight.storage.create_note_exclusive(dir.clone(), id, content)?
-        true
-    } catch {
-        _ => false,
-    }
-}
-
-priv fn seed_modern_omarchy(root: str) needs { std.sys.Fs } {
-    let paths = omarchy_paths_for_root(root)
-    let theme_dir = marklight.domain.OmarchyPaths.current_theme_dir(paths)
-    let _ = try {
-        std.sys.Fs.make_dir_all(theme_dir.clone())?
-        true
-    } catch {
-        _ => false,
-    }
-    let colors = "accent = \"#aabbcc\"\nbackground = \"#101418\"\nforeground = \"#eef2f5\"\nhyprland_active_border = \"#ff66aa #00ccff 45deg\"\nactive_tab_background = \"#1a2028\"\n"
-    let _ = try { std.sys.write_text(std.path.join(theme_dir.clone(), "colors.toml"), colors)?; true } catch { _ => false }
-    let _ = try { std.sys.write_text(std.path.join(paths.state_home, "omarchy/current/theme.name"), "tea-house\n")?; true } catch { _ => false }
-    let shell = "[controls]\nnormal-border = \"0xffffffff rgb(10,20,300,0.5) 45deg\"\nnormal-border-alpha = 0.4\nnormal-border-width = 2\nhover-cursor-fill-alpha = 0.1\nselected-fill-alpha = 0.2\n[popups]\nborder-width = 3\n[hyprland]\nactive-border = \"#112233\"\n"
-    let _ = try { std.sys.write_text(std.path.join(theme_dir, "shell.toml"), shell)?; true } catch { _ => false }
-    let hypr_dir = std.path.join(paths.config_home, "hypr")
-    let _ = try { std.sys.Fs.make_dir_all(hypr_dir.clone())?; true } catch { _ => false }
-    let lua = "local label = \"border_size = 77\"\nhl.config({ decoration = { rounding = 6 }, general = { border_size = 3 } })\n"
-    let _ = try { std.sys.write_text(std.path.join(hypr_dir, "looknfeel.lua"), lua)?; true } catch { _ => false }
 }
 
 // ---------------------------------------------------------------------------
@@ -283,25 +311,31 @@ test "ui e2e: switching Raw, Preview and Read modes renders each surface" {
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "doc.md", "# Title\n\n**bold** *italic* ~~strike~~ `code`\n\n- [ ] task\n\n> quote\n\n```\ncode line\n```\n")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-doc.md"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "doc.md")
         assert active_id(state) == "doc.md"
-        // Default mode is Preview.
         assert state.tabs[0].mode is marklight.domain.ViewMode.Preview
-        assert w.rect_of(mode_canvas_id().child("preview-view")).is_some()
+        assert s.frame.total_lines > 0u64
+        assert s.cache.mode == 1u8
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
+        assert hit_exists(s, HIT_FOCUS_EDITOR, 0u64, "")
 
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-0"))
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Raw
-        assert w.rect_of(mode_canvas_id().child("raw-editor")).is_some()
+        assert s.cache.mode == 0u8
+        assert s.frame.total_lines > 0u64
+        assert frame_has_text(s, "Write Markdown") == false
 
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-1"))
+        click_op(mut s, mut state, HIT_SET_MODE, 1u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Preview
-        assert w.rect_of(mode_canvas_id().child("preview-view")).is_some()
+        assert s.cache.mode == 1u8
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
 
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-2"))
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
-        assert w.rect_of(mode_canvas_id().child("read-view")).is_some()
+        assert s.cache.mode == 2u8
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
     }
 }
 
@@ -316,28 +350,27 @@ test "ui e2e: task checkboxes toggle in Preview and Read and persist" {
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "tasks.md", "Intro\n\n- [ ] first\n")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-tasks.md"))
-        assert state.tabs[0].mode is marklight.domain.ViewMode.Preview
-        let preview_task = mode_canvas_id().child("preview-view").child("preview-scroll").child("line-2").child("task-9")
-        assert w.rect_of(preview_task).is_some()
-        activate(mut state, mut w, preview_task)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "tasks.md")
+        match active_tab_index(state) {
+            .Some(ai) => assert state.tabs[ai].mode is marklight.domain.ViewMode.Preview,
+            .None => assert false,
+        }
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
+        click_first_op(mut s, mut state, HIT_TOGGLE_TASK)
         assert active_text(state) == "Intro\n\n- [x] first\n"
-        // Save now to verify disk.
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true })
+        send_key(mut s, mut state, 115i32, MOD_CTRL)
         match read_file_if_exists(note_path(root, "tasks.md")) {
             .Some(text) => assert text == "Intro\n\n- [x] first\n",
             .None => assert false,
         }
-        // Switch to Read and toggle back.
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-2"))
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
-        let read_task = mode_canvas_id().child("read-view").child("read-scroll").child("line-2").child("task-9")
-        assert w.rect_of(read_task).is_some()
-        activate(mut state, mut w, read_task)
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
+        click_first_op(mut s, mut state, HIT_TOGGLE_TASK)
         assert active_text(state) == "Intro\n\n- [ ] first\n"
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true })
+        send_key(mut s, mut state, 115i32, MOD_CTRL)
         match read_file_if_exists(note_path(root, "tasks.md")) {
             .Some(text) => assert text == "Intro\n\n- [ ] first\n",
             .None => assert false,
@@ -356,42 +389,41 @@ test "ui e2e: archived note blocks mode change, raw input and checkbox clicks un
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "locked.md", "Intro\n\n- [ ] first\n")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-locked.md"))
-        activate(mut state, mut w, tab_bar_id().child("btn-archive-active"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "locked.md")
+        click_op(mut s, mut state, HIT_ARCHIVE_ACTIVE, 0u64, "")
         assert state.tabs.is_empty()
-        activate(mut state, mut w, sidebar_id().child("filter-row").child("filter-archived"))
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-locked.md"))
-        assert state.tabs.len() == 1 && state.tabs[0].archived
+        click_op(mut s, mut state, HIT_SIDEBAR_FILTER, 1u64, "")
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "locked.md")
+        assert state.tabs.len() == 1u64 && state.tabs[0].archived
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
         let original = active_text(state)
         // Mode change refused.
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-0"))
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Read
         assert active_text(state) == original
         match state.status {
             .Some(m) => assert m.text == "Restore archived note to edit",
             .None => assert false,
         }
-        // Raw mutation message refused.
-        send_msg(mut state, mut w, Msg.RawText("X"))
-        assert active_text(state) == original
         // Read-view checkbox click refused.
-        let read_task = mode_canvas_id().child("read-view").child("read-scroll").child("line-2").child("task-9")
-        assert w.rect_of(read_task).is_some()
-        activate(mut state, mut w, read_task)
+        assert hit_exists_op(s, HIT_TOGGLE_TASK)
+        click_first_op(mut s, mut state, HIT_TOGGLE_TASK)
+        assert active_text(state) == original
+        // Raw typing refused while archived.
+        send_text(mut s, mut state, "X")
         assert active_text(state) == original
         // Restore via banner enables editing again.
-        activate(mut state, mut w, editor_area_id().child("archived-banner").child("btn-restore-archived"))
+        click_op(mut s, mut state, HIT_RESTORE_NOTE, 0u64, "locked.md")
         assert !state.tabs[0].archived
         assert state.tabs[0].mode is marklight.domain.ViewMode.Preview
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-0"))
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
         assert state.tabs[0].mode is marklight.domain.ViewMode.Raw
-        assert w.rect_of(mode_canvas_id().child("raw-editor")).is_some()
-        click_raw_editor(mut state, mut w)
-        type_text(mut state, mut w, "Z")
-        assert active_text(state).len == original.len + 1u64
+        assert hit_exists(s, HIT_FOCUS_EDITOR, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_text(mut s, mut state, "Z")
+        assert active_text(state).len() == original.len() + 1u64
     }
 }
 
@@ -407,28 +439,24 @@ test "ui e2e: archiving and restoring a note via sidebar filters" {
         seed_note(root, "a.md", "alpha")
         seed_note(root, "b.md", "beta")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        // Active filter lists both notes.
-        assert w.rect_of(sidebar_id().child("note-list").child("note-a.md")).is_some()
-        assert w.rect_of(sidebar_id().child("note-list").child("note-b.md")).is_some()
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-a.md"))
+        let s = open_session()
+        render(mut s, state)
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "a.md")
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "b.md")
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "a.md")
         assert active_id(state) == "a.md"
-        activate(mut state, mut w, tab_bar_id().child("btn-archive-active"))
+        click_op(mut s, mut state, HIT_ARCHIVE_ACTIVE, 0u64, "")
         assert state.tabs.is_empty()
-        assert w.rect_of(sidebar_id().child("note-list").child("note-a.md")).is_none()
-        assert w.rect_of(sidebar_id().child("note-list").child("note-b.md")).is_some()
-        // Archived filter lists a with a Restore button.
-        activate(mut state, mut w, sidebar_id().child("filter-row").child("filter-archived"))
-        assert w.rect_of(sidebar_id().child("note-list").child("note-a.md")).is_some()
-        let restore_btn = sidebar_id().child("note-list").child("note-a.md").child("note-restore-a.md")
-        assert w.rect_of(restore_btn).is_some()
-        activate(mut state, mut w, restore_btn)
-        assert w.rect_of(sidebar_id().child("note-list").child("note-a.md")).is_none()
+        assert !hit_exists(s, HIT_OPEN_NOTE, 0u64, "a.md")
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "b.md")
+        click_op(mut s, mut state, HIT_SIDEBAR_FILTER, 1u64, "")
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "a.md")
+        assert hit_exists(s, HIT_RESTORE_NOTE, 0u64, "a.md")
+        click_op(mut s, mut state, HIT_RESTORE_NOTE, 0u64, "a.md")
+        assert !hit_exists(s, HIT_OPEN_NOTE, 0u64, "a.md")
         assert state.config.archived_files.is_empty()
-        // Active filter shows it again.
-        activate(mut state, mut w, sidebar_id().child("filter-row").child("filter-active"))
-        assert w.rect_of(sidebar_id().child("note-list").child("note-a.md")).is_some()
+        click_op(mut s, mut state, HIT_SIDEBAR_FILTER, 0u64, "")
+        assert hit_exists(s, HIT_OPEN_NOTE, 0u64, "a.md")
     }
 }
 
@@ -443,19 +471,16 @@ test "ui e2e: rename dialog edits and renames the file on disk" {
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "old.md", "hello")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-old.md"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "old.md")
         assert active_id(state) == "old.md"
-        send_key(mut state, mut w, ui.KeyIn.F { n: 2u8 }, ui.Mods {})
+        send_key(mut s, mut state, 14i32, 0u32)
         assert state.overlay is marklight.domain.Overlay.Rename
-        let rename_input = modal_dialog_id("rename-dialog").child("rename-input")
-        assert w.rect_of(rename_input).is_some()
-        focus_id(mut state, mut w, rename_input)
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
-        type_text(mut state, mut w, "renamed")
+        assert hit_exists(s, HIT_FOCUS_INPUT, 0u64, "")
+        send_text(mut s, mut state, "renamed")
         assert state.rename_input.text == "renamed"
-        activate(mut state, mut w, modal_dialog_id("rename-dialog").child("rename-actions").child("btn-rename-confirm"))
+        click_op(mut s, mut state, HIT_COMMIT_RENAME, 0u64, "")
         assert state.overlay is marklight.domain.Overlay.None
         assert read_file_if_exists(note_path(root, "old.md")).is_none()
         match read_file_if_exists(note_path(root, "renamed.md")) {
@@ -479,20 +504,16 @@ test "ui e2e: rename collision shows inline error and Escape cancels" {
         seed_note(root, "old.md", "one")
         seed_note(root, "taken.md", "two")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-old.md"))
-        send_key(mut state, mut w, ui.KeyIn.F { n: 2u8 }, ui.Mods {})
-        let rename_input = modal_dialog_id("rename-dialog").child("rename-input")
-        focus_id(mut state, mut w, rename_input)
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
-        type_text(mut state, mut w, "taken")
-        activate(mut state, mut w, modal_dialog_id("rename-dialog").child("rename-actions").child("btn-rename-confirm"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "old.md")
+        send_key(mut s, mut state, 14i32, 0u32)
+        send_text(mut s, mut state, "taken")
+        click_op(mut s, mut state, HIT_COMMIT_RENAME, 0u64, "")
         assert state.overlay is marklight.domain.Overlay.Rename
         assert state.overlay_error is .Some(_)
-        assert w.rect_of(modal_dialog_id("rename-dialog").child("rename-error")).is_some()
         assert read_file_if_exists(note_path(root, "old.md")).is_some()
-        send_key(mut state, mut w, ui.KeyIn.Escape, ui.Mods {})
+        send_key(mut s, mut state, KEY_ESCAPE, 0u32)
         assert state.overlay is marklight.domain.Overlay.None
         assert state.overlay_error is .None
         assert read_file_if_exists(note_path(root, "old.md")).is_some()
@@ -517,31 +538,31 @@ test "ui e2e: settings switches themes, follows and opts out of Omarchy, and app
         assert state.kit_metrics.control_border_width == 2.0
         assert state.kit_metrics.popup_border_width == 3.0
         let us0 = ui_style(state)
-        assert us0.control_border == 2.0 && us0.panel_radius == 10.0
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("sidebar-header").child("btn-settings"))
+        assert us0.control_border == 2 && us0.panel_radius == 10
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_TOGGLE_SETTINGS, 0u64, "")
         assert state.overlay is marklight.domain.Overlay.Settings
-        assert w.rect_of(modal_dialog_id("settings-dialog")).is_some()
+        assert hit_exists(s, HIT_CANCEL_OVERLAY, 0u64, "")
         // Pick a built-in theme and opt out of Omarchy.
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("theme-list").child("theme-nord"))
+        click_op(mut s, mut state, HIT_SELECT_THEME, 0u64, "nord")
         assert state.theme.id == "nord"
         assert state.config.theme == "nord"
         assert state.config.follow_omarchy == .Some(false)
         assert state.omarchy_style is .None
         let us1 = ui_style(state)
-        assert us1.control_border == 1.0
+        assert us1.control_border == 1
         // Select Omarchy again to follow it.
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("theme-list").child("theme-omarchy"))
+        click_op(mut s, mut state, HIT_SELECT_THEME, 0u64, "omarchy")
         assert state.theme.id == "omarchy"
         assert state.config.follow_omarchy == .Some(true)
         assert state.omarchy_style is .Some(_)
-        assert ui_style(state).control_border == 2.0
+        assert ui_style(state).control_border == 2
         // Default mode selector.
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("settings-default-mode-row").child("default-mode-0"))
+        click_op(mut s, mut state, HIT_SET_DEFAULT_MODE, 0u64, "")
         assert state.config.default_mode is marklight.domain.ViewMode.Raw
         // Close settings.
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("settings-header").child("btn-close-settings"))
+        click_op(mut s, mut state, HIT_CANCEL_OVERLAY, 0u64, "")
         assert state.overlay is marklight.domain.Overlay.None
     }
 }
@@ -560,24 +581,23 @@ test "ui e2e: settings switches base folder and persists default mode" {
         let _ = try { std.sys.Fs.make_dir_all(folder2.clone())?; true } catch { _ => false }
         let _ = try { marklight.storage.create_note_exclusive(folder2.clone(), "second.md", "two")?; true } catch { _ => false }
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("sidebar-header").child("btn-settings"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_TOGGLE_SETTINGS, 0u64, "")
         // Default mode Read.
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("settings-default-mode-row").child("default-mode-2"))
+        click_op(mut s, mut state, HIT_SET_DEFAULT_MODE, 2u64, "")
         assert state.config.default_mode is marklight.domain.ViewMode.Read
-        // Base folder edit through the text field.
-        let field = modal_dialog_id("settings-dialog").child("settings-folder-row").child("settings-folder-input")
-        assert w.rect_of(field).is_some()
-        focus_id(mut state, mut w, field)
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true })
-        type_text(mut state, mut w, folder2.clone())
+        // Base folder edit through the overlay input.
+        assert hit_exists(s, HIT_FOCUS_INPUT, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_INPUT, 0u64, "")
+        send_key(mut s, mut state, 97i32, MOD_CTRL)
+        send_text(mut s, mut state, folder2.clone())
         assert state.base_dir_input.text == folder2
-        activate(mut state, mut w, modal_dialog_id("settings-dialog").child("settings-folder-row").child("btn-apply-folder"))
+        click_op(mut s, mut state, HIT_APPLY_BASE_DIR, 0u64, "")
         assert state.overlay is marklight.domain.Overlay.None
         assert state.base_dir_resolved == folder2
         assert state.config.base_dir == folder2
-        assert state.notes.len() == 1 && state.notes[0].id == "second.md"
+        assert state.notes.len() == 1u64 && state.notes[0].id == "second.md"
         let cfg = marklight.storage.load_config(std.path.join(root, "config.toml"))?
         assert cfg.base_dir == folder2
         assert cfg.default_mode is marklight.domain.ViewMode.Read
@@ -597,39 +617,39 @@ test "ui e2e: sidebar collapses and expands and tabs cycle and close" {
         seed_note(root, "b.md", "B")
         seed_note(root, "c.md", "C")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        assert w.rect_of(sidebar_id()).is_some()
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true })
+        let s = open_session()
+        render(mut s, state)
+        assert s.layout.side_w == SIDEBAR_W
+        send_key(mut s, mut state, 98i32, MOD_CTRL)
         assert state.config.sidebar_collapsed
-        assert w.rect_of(sidebar_id()).is_none()
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true })
+        assert s.layout.side_w == 0
+        send_key(mut s, mut state, 98i32, MOD_CTRL)
         assert !state.config.sidebar_collapsed
-        assert w.rect_of(sidebar_id()).is_some()
+        assert s.layout.side_w == SIDEBAR_W
         // Open three notes from the sidebar.
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-a.md"))
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-b.md"))
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-c.md"))
-        assert state.tabs.len() == 3
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "a.md")
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "b.md")
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "c.md")
+        assert state.tabs.len() == 3u64
         assert active_id(state) == "c.md"
         // Tab navigation shortcuts.
-        send_key(mut state, mut w, ui.KeyIn.Tab, ui.Mods { cmd: true, shift: true })
+        send_key(mut s, mut state, KEY_TAB, MOD_CTRL | MOD_SHIFT)
         assert active_id(state) == "b.md"
-        send_key(mut state, mut w, ui.KeyIn.Tab, ui.Mods { cmd: true })
+        send_key(mut s, mut state, KEY_TAB, MOD_CTRL)
         assert active_id(state) == "c.md"
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true })
+        send_key(mut s, mut state, 49i32, MOD_CTRL)
         assert active_id(state) == "a.md"
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: '9' }, ui.Mods { cmd: true })
+        send_key(mut s, mut state, 57i32, MOD_CTRL)
         assert active_id(state) == "c.md"
         // Click tab and close with shortcut.
-        activate(mut state, mut w, tab_bar_id().child("tab-strip").child("tab-b.md"))
+        click_op(mut s, mut state, HIT_SELECT_TAB, 0u64, "b.md")
         assert active_id(state) == "b.md"
-        send_key(mut state, mut w, ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true })
-        assert state.tabs.len() == 2
+        send_key(mut s, mut state, 119i32, MOD_CTRL)
+        assert state.tabs.len() == 2u64
         assert active_id(state) == "c.md"
         // Close another tab via its x button.
-        activate(mut state, mut w, tab_bar_id().child("tab-strip").child("tab-a.md").child("tab-close-a.md"))
-        assert state.tabs.len() == 1
+        click_op(mut s, mut state, HIT_CLOSE_TAB, 0u64, "a.md")
+        assert state.tabs.len() == 1u64
         assert active_id(state) == "c.md"
     }
 }
@@ -646,30 +666,32 @@ test "ui e2e: twenty headless frames across modes keep state and render intact" 
         let original = "# Heading\n\nParagraph with **bold**, *italic*, ~~strike~~ and `code`.\n\n- [ ] open task\n- [x] done task\n\n> quote line\n\n```\nlet x = 1\n```\n\n[link](https://example.com)\n"
         seed_note(root, "rich.md", original)
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-rich.md"))
-        let frames: u64 = 0
-        for i in 0..18u64 {
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "rich.md")
+        let frames: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 18u64 {
             let mode = (i % 3u64).to_u8()
-            send_msg(mut state, mut w, Msg.SetMode { mode: mode })
+            click_op(mut s, mut state, HIT_SET_MODE, mode.to_u64(), "")
             if i % 5u64 == 0u64 {
-                send_key(mut state, mut w, ui.KeyIn.Char { ch: ',', }, ui.Mods { cmd: true })
-                send_key(mut state, mut w, ui.KeyIn.Escape, ui.Mods {})
+                send_key(mut s, mut state, 44i32, MOD_CTRL)
+                send_key(mut s, mut state, KEY_ESCAPE, 0u32)
             }
             if i % 7u64 == 0u64 {
-                send_key(mut state, mut w, ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true })
+                send_key(mut s, mut state, 98i32, MOD_CTRL)
             }
-            step_frame(state, mut w)
+            render(mut s, state)
             frames += 2u64
-            assert w.node_count() > 0u64
+            assert s.frame.ops.len() > 0u64
             assert active_id(state) == "rich.md"
             assert active_text(state) == original
-            assert state.notes.len() == 1
+            assert state.notes.len() == 1u64
+            i += 1u64
         }
         assert frames >= 20u64
-        assert w.rect_of(mode_canvas_id()).is_some()
-        assert state.tabs.len() == 1
+        assert s.frame.hits.len() > 0u64
+        assert state.tabs.len() == 1u64
     }
 }
 
@@ -684,29 +706,28 @@ test "ui e2e: status toast appears for archive info and invalid theme error, Esc
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "toast.md", "content")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-toast.md"))
-        activate(mut state, mut w, tab_bar_id().child("btn-archive-active"))
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "toast.md")
+        click_op(mut s, mut state, HIT_ARCHIVE_ACTIVE, 0u64, "")
         assert state.status is .Some(_)
-        let toast_id = ui.key("app-shell").child("toast-layer").child("status-toast")
-        assert w.rect_of(toast_id).is_some()
-        send_key(mut state, mut w, ui.KeyIn.Escape, ui.Mods {})
+        assert hit_exists(s, HIT_DISMISS_STATUS, 0u64, "")
+        send_key(mut s, mut state, KEY_ESCAPE, 0u32)
         assert state.status is .None
-        assert w.rect_of(toast_id).is_none()
+        assert !hit_exists(s, HIT_DISMISS_STATUS, 0u64, "")
         // Theme error sticky toast.
-        send_msg(mut state, mut w, Msg.SelectTheme("does-not-exist"))
+        marklight.app.dispatch(mut state, marklight.domain.Command.SelectTheme("does-not-exist"))
+        render(mut s, state)
         assert state.status is .Some(_)
         match state.status {
             .Some(m) => assert m.kind is marklight.domain.StatusKind.ThemeError,
             .None => assert false,
         }
-        assert w.rect_of(toast_id).is_some()
-        activate(mut state, mut w, toast_id.child("btn-dismiss-status"))
+        assert hit_exists(s, HIT_DISMISS_STATUS, 0u64, "")
+        click_op(mut s, mut state, HIT_DISMISS_STATUS, 0u64, "")
         assert state.status is .None
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // 14. Clickable links in Preview and Read
@@ -719,27 +740,147 @@ test "ui e2e: preview and read link buttons dispatch OpenLink" {
         let root = std.r#test.TempDir.path(td)
         seed_note(root, "links.md", "Docs\n\n[docs](ftp://example)\n")
         let state = load_ui_state(root)
-        let w = open_scene()
-        step_frame(state, mut w)
-        activate(mut state, mut w, sidebar_id().child("note-list").child("note-links.md"))
-        // Preview line 2 is inactive (caret on line 0), so the link button exists.
-        let preview_link = mode_canvas_id().child("preview-view").child("preview-scroll").child("line-2").child("link-2-1")
-        assert w.rect_of(preview_link).is_some()
-        activate(mut state, mut w, preview_link)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "links.md")
+        assert hit_exists(s, HIT_OPEN_LINK, 0u64, "ftp://example")
+        click_op(mut s, mut state, HIT_OPEN_LINK, 0u64, "ftp://example")
         match state.status {
             .Some(m) => assert m.text == "Unsupported link: ftp://example",
             .None => assert false,
         }
-        send_key(mut state, mut w, ui.KeyIn.Escape, ui.Mods {})
+        send_key(mut s, mut state, KEY_ESCAPE, 0u32)
         assert state.status is .None
-        // Read mode renders the same clickable link.
-        activate(mut state, mut w, tab_bar_id().child("mode-switch").child("mode-2"))
-        let read_link = mode_canvas_id().child("read-view").child("read-scroll").child("line-2").child("link-2-1")
-        assert w.rect_of(read_link).is_some()
-        activate(mut state, mut w, read_link)
+        click_op(mut s, mut state, HIT_SET_MODE, 2u64, "")
+        assert hit_exists(s, HIT_OPEN_LINK, 0u64, "ftp://example")
+        click_op(mut s, mut state, HIT_OPEN_LINK, 0u64, "ftp://example")
         match state.status {
             .Some(m) => assert m.text == "Unsupported link: ftp://example",
             .None => assert false,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. 256 KiB Preview virtualization & O(N) cache
+// ---------------------------------------------------------------------------
+
+test "ui e2e: 256 KiB preview virtualizes visible lines and reuses the decoration cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-256k")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let chunk = "## Heading with **bold** and *italic* text and [link](https://example.com)\n\n- [ ] task item with `code` and ~~strike~~ and more words here\n\n"
+        let doc: str = ""
+        while doc.len < 270000u64 {
+            doc.push(chunk.clone())
+        }
+        assert doc.len >= 262144u64
+        seed_note(root, "huge.md", doc.clone())
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "huge.md")
+        assert state.tabs[0].mode is marklight.domain.ViewMode.Preview
+        assert s.frame.total_lines > 4000u64
+        assert s.frame.visible_lines_rendered > 0u64
+        assert s.frame.visible_lines_rendered <= 80u64
+        assert s.frame.ops.len() <= 2000u64
+        assert s.cache.cache_builds == 1u64
+        let hits_after_first = s.cache.cache_hits
+        // Scroll down 2000 px through the editor.
+        scroll_at(mut s, mut state, 600i32, 400i32, 2000i32)
+        assert s.cache.cache_builds == 1u64
+        assert s.cache.cache_hits > hits_after_first
+        assert s.frame.total_lines > 4000u64
+        assert s.frame.visible_lines_rendered <= 80u64
+        assert s.frame.ops.len() <= 2000u64
+        // Nine more frames at further offsets.
+        let i: u64 = 0u64
+        while i < 9u64 {
+            scroll_at(mut s, mut state, 600i32, 400i32, 300i32)
+            assert s.cache.cache_builds == 1u64
+            assert s.frame.total_lines > 4000u64
+            assert s.frame.visible_lines_rendered <= 80u64
+            assert s.frame.ops.len() <= 2000u64
+            i += 1u64
+        }
+        assert s.cache.cache_hits >= hits_after_first + 10u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Raw/Preview keyboard editing, task Enter continuation, overlay focus
+// ---------------------------------------------------------------------------
+
+test "ui e2e: raw and preview editing, task Enter continuation and overlays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("ml-ui-edit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        seed_note(root, "tasks.md", "- [ ] one")
+        seed_note(root, "old.md", "old body")
+        let folder2 = std.path.join(root, "second-workspace")
+        let _ = try { std.sys.Fs.make_dir_all(folder2.clone())?; true } catch { _ => false }
+        let state = load_ui_state(root)
+        let s = open_session()
+        render(mut s, state)
+
+        // Raw editing: typing, backspace, enter and arrows.
+        click_op(mut s, mut state, HIT_NEW_NOTE, 0u64, "")
+        click_op(mut s, mut state, HIT_SET_MODE, 0u64, "")
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_text(mut s, mut state, "abc")
+        assert active_text(state) == "abc"
+        send_key(mut s, mut state, KEY_BACKSPACE, 0u32)
+        assert active_text(state) == "ab"
+        send_key(mut s, mut state, KEY_ENTER, 0u32)
+        assert active_text(state) == "ab\n"
+        send_text(mut s, mut state, "xy")
+        assert active_text(state) == "ab\nxy"
+        send_key(mut s, mut state, KEY_LEFT, 0u32)
+        send_text(mut s, mut state, "Z")
+        assert active_text(state) == "ab\nxZy"
+        send_key(mut s, mut state, KEY_DELETE, 0u32)
+        assert active_text(state) == "ab\nxZ"
+
+        // Preview editing: task Enter continuation.
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "tasks.md")
+        match active_tab_index(state) {
+            .Some(ai) => assert state.tabs[ai].mode is marklight.domain.ViewMode.Preview,
+            .None => assert false,
+        }
+        click_op(mut s, mut state, HIT_FOCUS_EDITOR, 0u64, "")
+        send_key(mut s, mut state, KEY_END, 0u32)
+        send_text(mut s, mut state, "!")
+        assert active_text(state) == "- [ ] one!"
+        send_key(mut s, mut state, KEY_ENTER, 0u32)
+        assert active_text(state) == "- [ ] one!\n- [ ] "
+
+        // Rename overlay typing + Enter commit; typing stays out of the editor.
+        click_op(mut s, mut state, HIT_OPEN_NOTE, 0u64, "old.md")
+        let before = active_text(state)
+        send_key(mut s, mut state, KEY_F2, 0u32)
+        assert state.overlay is marklight.domain.Overlay.Rename
+        send_text(mut s, mut state, "renamed")
+        assert state.rename_input.text == "renamed"
+        assert active_text(state) == before
+        send_key(mut s, mut state, KEY_ENTER, 0u32)
+        assert state.overlay is marklight.domain.Overlay.None
+        assert read_file_if_exists(note_path(root, "old.md")).is_none()
+        match read_file_if_exists(note_path(root, "renamed.md")) {
+            .Some(text) => assert text == "old body",
+            .None => assert false,
+        }
+
+        // Settings overlay base-dir typing + Enter Apply.
+        send_key(mut s, mut state, 44i32, MOD_CTRL)
+        assert state.overlay is marklight.domain.Overlay.Settings
+        send_key(mut s, mut state, 97i32, MOD_CTRL)
+        send_text(mut s, mut state, folder2.clone())
+        assert state.base_dir_input.text == folder2
+        send_key(mut s, mut state, KEY_ENTER, 0u32)
+        assert state.overlay is marklight.domain.Overlay.None
+        assert state.base_dir_resolved == folder2
     }
 }

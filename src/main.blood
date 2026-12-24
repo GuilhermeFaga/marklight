@@ -4,7 +4,7 @@ namespace marklight
 pub const VERSION_LINE: str = "marklight 0.4.1 (blood)"
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, marklight.ui.MlHost } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--bench" {
             let bench_args: Vec<str> = []
@@ -23,7 +23,7 @@ pub fn main() -> u8 {
         }
         if want_version {
             let ok = try {
-                std.sys.Stdio.write_out("marklight 0.4.1 (blood)\n")?
+                std.sys.Stdio.write_out(std.bytes.of_str("${VERSION_LINE}\n"))?
                 true
             } catch {
                 _ => false,
@@ -32,13 +32,6 @@ pub fn main() -> u8 {
             return 1u8
         }
         let state = marklight.app.initial_state()
-        ui.app.run(
-            "Marklight",
-            1180.0,
-            760.0,
-            move state,
-            marklight.ui.render_app,
-            marklight.ui.on_app,
-        )
+        marklight.ui.run_desktop(move state)
     }
 }
