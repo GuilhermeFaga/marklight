@@ -915,7 +915,7 @@ test "ui e2e: multi-line link with nested bold keeps bold face and link hits on 
         assert saw_bold
         let link_hits: u64 = 0u64
         for h in s.frame.hits {
-            if h.kind == HIT_OPEN_LINK && h.text == "https://example.com" {
+            if h.op == HIT_OPEN_LINK && h.arg == "https://example.com" {
                 link_hits += 1u64
             }
         }
